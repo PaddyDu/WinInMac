@@ -93,6 +93,17 @@ Start-Process reg -Verb RunAs -ArgumentList 'add "HKLM\SOFTWARE\Microsoft\Window
 
 ---
 
+## Download
+
+Download the latest `WinInMac-arm64.dmg` from [GitHub Releases](https://github.com/PaddyDu/WinInMac/releases/latest) (Apple Silicon `arm64`, macOS 14.0+), open the disk image, and drag **WinInMac.app** into **Applications**.
+
+> Because open-source builds are currently ad-hoc signed rather than notarized with an Apple Developer ID, if macOS Gatekeeper blocks the first launch, run:
+> ```bash
+> xattr -cr /Applications/WinInMac.app
+> ```
+
+---
+
 ## Build from Source
 
 1. Install Xcode 16+ and Homebrew dependencies:
@@ -149,6 +160,7 @@ flowchart LR
 
 - Powered by [FreeRDP 3](https://www.freerdp.com/) for core RDP, `MS-RDPEDISP`, `MS-RDPERP` (RemoteApp), `cliprdr`, `rdpsnd`, and `rdpdr` protocol support.
 - Special thanks to the [LINUX DO](https://linux.do) community — *the new ideal community* — for open-source inspiration, technical discussions, and a welcoming space for developers.
+- Join the discussion and share feedback on the [LINUX DO community thread](https://linux.do/t/topic/3307451).
 
 ## License
 

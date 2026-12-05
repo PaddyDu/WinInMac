@@ -93,6 +93,17 @@ Start-Process reg -Verb RunAs -ArgumentList 'add "HKLM\SOFTWARE\Microsoft\Window
 
 ---
 
+## 下载安装
+
+前往 [GitHub Releases](https://github.com/PaddyDu/WinInMac/releases/latest) 下载最新的 `WinInMac-arm64.dmg`（适用 Apple Silicon `arm64`，macOS 14.0+），打开镜像后将 **WinInMac.app** 拖入 **应用程序（Applications）** 即可使用。
+
+> 开源构建目前采用本地 Ad-hoc 签名（暂未购买 Apple 开发者公证证书）。如果首次打开提示「已损坏」或「无法验证开发者」，在终端执行以下命令解除隔离属性即可：
+> ```bash
+> xattr -cr /Applications/WinInMac.app
+> ```
+
+---
+
 ## 从源码构建（开发者）
 
 1. 安装 Xcode 16+ 与 Homebrew 依赖：
@@ -149,6 +160,7 @@ flowchart LR
 
 - 感谢 [FreeRDP 3](https://www.freerdp.com/) 提供的底层 RDP、`MS-RDPEDISP`、`MS-RDPERP`（RemoteApp）、`cliprdr`、`rdpsnd` 与 `rdpdr` 协议支持。
 - 感谢 [LINUX DO](https://linux.do) 社区 —— 新的理想型社区，提供优质的开源交流氛围与展示平台；本项目认可并支持 LINUX DO 社区的开源分享精神。
+- 欢迎前往 [LINUX DO 社区原帖](https://linux.do/t/topic/3307451) 交流使用心得与反馈建议。
 
 ## 开源许可
 
