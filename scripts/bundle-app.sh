@@ -4,10 +4,16 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="$ROOT_DIR/build"
 DERIVED_DATA="$BUILD_DIR/DerivedData"
+DEPS_PREFIX="$BUILD_DIR/deps/prefix"
+DEPS_LIB="$DEPS_PREFIX/lib"
 APP_OUT="$BUILD_DIR/WinInMac.app"
 DMG_OUT="$BUILD_DIR/WinInMac-arm64.dmg"
+DEPLOYMENT_TARGET="14.0"
 
 cd "$ROOT_DIR"
+
+echo "==> Ensuring self-contained macOS ${DEPLOYMENT_TARGET}+ dependencies..."
+bash "$ROOT_DIR/scripts/build-deps.sh"
 
 echo "==> Generating Xcode project..."
 xcodegen generate
@@ -34,18 +40,48 @@ cp -R "$BUILT_APP" "$APP_OUT"
 FRAMEWORKS_DIR="$APP_OUT/Contents/Frameworks"
 mkdir -p "$FRAMEWORKS_DIR"
 BIN_PATH="$APP_OUT/Contents/MacOS/WinInMac"
+PROXY_PATH="$APP_OUT/Contents/Helpers/WinInMacAppProxy"
 
-echo "==> Bundling Homebrew dylibs into Contents/Frameworks..."
+echo "==> Bundling self-contained dylibs from $DEPS_LIB into Contents/Frameworks..."
+resolve_dep_path() {
+  local dep="$1"
+  local base
+  base="$(basename "$dep")"
+  if [[ "$dep" == /opt/homebrew/* || "$dep" == /usr/local/* ]]; then
+    echo "Error: forbidden external dependency '$dep' (must come from $DEPS_LIB)" >&2
+    exit 1
+  elif [[ "$dep" == @rpath/* ]]; then
+    if [[ -f "$DEPS_LIB/$base" ]]; then
+      echo "$DEPS_LIB/$base"
+    else
+      echo "Error: could not resolve '$dep' in $DEPS_LIB" >&2
+      exit 1
+    fi
+  elif [[ "$dep" == "$DEPS_LIB"/* ]]; then
+    if [[ -f "$dep" ]]; then
+      echo "$dep"
+    else
+      echo "Error: missing dependency '$dep'" >&2
+      exit 1
+    fi
+  else
+    echo "Error: unexpected non-system dependency '$dep'" >&2
+    exit 1
+  fi
+}
+
 resolve_and_copy_deps() {
   local target="$1"
   local deps
-  deps=$(otool -L "$target" | tail -n +2 | awk '{print $1}' | grep -E '^/opt/homebrew/' || true)
+  deps=$(otool -L "$target" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/|/usr/lib/)' || true)
   for dep in $deps; do
     local base
     base="$(basename "$dep")"
     local dest="$FRAMEWORKS_DIR/$base"
     if [[ ! -f "$dest" ]]; then
-      cp -L "$dep" "$dest"
+      local src
+      src="$(resolve_dep_path "$dep")"
+      cp -L "$src" "$dest"
       chmod 755 "$dest"
       install_name_tool -id "@rpath/$base" "$dest"
       resolve_and_copy_deps "$dest"
@@ -58,24 +94,96 @@ resolve_and_copy_deps "$BIN_PATH"
 rewrite_refs() {
   local target="$1"
   local deps
-  deps=$(otool -L "$target" | tail -n +2 | awk '{print $1}' | grep -E '^/opt/homebrew/' || true)
+  deps=$(otool -L "$target" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/|/usr/lib/)' || true)
   for dep in $deps; do
     local base
     base="$(basename "$dep")"
-    install_name_tool -change "$dep" "@rpath/$base" "$target"
+    local desired="@rpath/$base"
+    if [[ "$dep" != "$desired" ]]; then
+      install_name_tool -change "$dep" "$desired" "$target"
+    fi
   done
 }
 
 rewrite_refs "$BIN_PATH"
+install_name_tool -delete_rpath "$DEPS_LIB" "$BIN_PATH" 2>/dev/null || true
 install_name_tool -delete_rpath "/opt/homebrew/opt/freerdp/lib" "$BIN_PATH" 2>/dev/null || true
+
 for lib in "$FRAMEWORKS_DIR"/*.dylib; do
   [[ -e "$lib" ]] || continue
   rewrite_refs "$lib"
+  install_name_tool -delete_rpath "@loader_path/../lib" "$lib" 2>/dev/null || true
+  install_name_tool -delete_rpath "$DEPS_LIB" "$lib" 2>/dev/null || true
+  install_name_tool -delete_rpath "/opt/homebrew/opt/freerdp/lib" "$lib" 2>/dev/null || true
 done
 
 echo "==> Ad-hoc code signing bundled app..."
 codesign --force --deep --sign - "$APP_OUT"
 codesign --verify --deep --strict "$APP_OUT"
+
+echo "==> Running release compatibility audit..."
+TARGETS=("$BIN_PATH" "$PROXY_PATH")
+for lib in "$FRAMEWORKS_DIR"/*.dylib; do
+  [[ -e "$lib" ]] || continue
+  TARGETS+=("$lib")
+done
+
+for target in "${TARGETS[@]}"; do
+  name="$(basename "$target")"
+
+  minos="$(vtool -show-build "$target" | awk '/minos/{print $2; exit}')"
+  if [[ -z "$minos" ]]; then
+    echo "Error: failed to read minos for $name" >&2
+    exit 1
+  fi
+  major="${minos%%.*}"
+  minor="${minos#*.}"
+  minor="${minor%%.*}"
+  if (( major > 14 || (major == 14 && minor > 0) )); then
+    echo "Error: $name has minos $minos (> $DEPLOYMENT_TARGET)" >&2
+    exit 1
+  fi
+
+  if otool -L "$target" | tail -n +2 | awk '{print $1}' | grep -qE "(/opt/homebrew/|/usr/local/|$ROOT_DIR)"; then
+    echo "Error: $name contains forbidden library reference:" >&2
+    otool -L "$target" >&2
+    exit 1
+  fi
+
+  while IFS= read -r dep; do
+    [[ -z "$dep" ]] && continue
+    case "$dep" in
+      /System/*|/usr/lib/*) ;;
+      @rpath/*)
+        dep_base="${dep#@rpath/}"
+        if [[ ! -f "$FRAMEWORKS_DIR/$dep_base" ]]; then
+          echo "Error: $name references missing bundled dylib '$dep'" >&2
+          exit 1
+        fi
+        ;;
+      *)
+        echo "Error: $name has unexpected non-system dependency '$dep'" >&2
+        exit 1
+        ;;
+    esac
+  done < <(otool -L "$target" | tail -n +2 | awk '{print $1}')
+
+  if otool -l "$target" | grep -A2 'cmd LC_RPATH' | grep -qE "(/opt/homebrew/|/usr/local/|$ROOT_DIR)"; then
+    echo "Error: $name retains build-time LC_RPATH:" >&2
+    otool -l "$target" | grep -A2 'cmd LC_RPATH' >&2
+    exit 1
+  fi
+
+  if nm -u -m "$target" | grep -qE '\b_(pipe2|dup3)\b'; then
+    echo "Error: $name references forbidden macOS 27+ symbol (_pipe2/_dup3)" >&2
+    exit 1
+  fi
+done
+
+if ! otool -l "$BIN_PATH" | grep -A2 'cmd LC_RPATH' | grep -q '@executable_path/../Frameworks'; then
+  echo "Error: $BIN_PATH is missing @executable_path/../Frameworks rpath" >&2
+  exit 1
+fi
 
 echo "==> Creating DMG..."
 DMG_STAGING="$BUILD_DIR/dmg-staging"
@@ -86,6 +194,8 @@ ln -s /Applications "$DMG_STAGING/Applications"
 hdiutil create -volname "WinInMac" -srcfolder "$DMG_STAGING" -ov -format UDZO "$DMG_OUT"
 rm -rf "$DMG_STAGING"
 
+echo "==> Bundled Frameworks:"
+ls -lh "$FRAMEWORKS_DIR"
 echo "==> Done:"
 echo "  App: $APP_OUT"
-echo "  DMG: $DMG_OUT"
+echo "  DMG: $DMG_OUT ($(du -h "$DMG_OUT" | awk '{print $1}'))"

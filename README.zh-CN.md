@@ -106,20 +106,21 @@ Start-Process reg -Verb RunAs -ArgumentList 'add "HKLM\SOFTWARE\Microsoft\Window
 
 ## 从源码构建（开发者）
 
-1. 安装 Xcode 16+ 与 Homebrew 依赖：
+1. 安装 Xcode 16+ 与构建工具（`cmake`、`ninja`、`xcodegen`；仅当不执行 `scripts/build-deps.sh` 直接跑测试时才需要 Homebrew 版 `freerdp`）：
 
 ```bash
-brew install freerdp xcodegen
+brew install cmake ninja xcodegen
 ```
 
-2. 生成 Xcode 工程并运行全部 73 项单元测试（将编译警告视为错误）：
+2. 编译兼容 macOS 14.0+ 的独立 OpenSSL 与 FreeRDP 3 依赖、生成 Xcode 工程并运行全部 73 项单元测试（将编译警告视为错误）：
 
 ```bash
+bash scripts/build-deps.sh
 xcodegen generate
 xcodebuild -project WinInMac.xcodeproj -scheme WinInMac -destination 'platform=macOS,arch=arm64' SWIFT_TREAT_WARNINGS_AS_ERRORS=YES test
 ```
 
-3. 打包独立 `.app` 与 `.dmg`（自动收拢 FreeRDP / FFmpeg 动态库、嵌入 `WinInMacAppProxy` 并执行 Ad-hoc 签名）：
+3. 打包独立 `.app` 与 `.dmg`（自动构建/复用 `build/deps/prefix` 中的 `14.0+` 精简动态库、嵌入 `WinInMacAppProxy`、执行 Ad-hoc 签名与系统兼容性校验）：
 
 ```bash
 bash scripts/bundle-app.sh

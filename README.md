@@ -106,20 +106,21 @@ Download the latest `WinInMac-arm64.dmg` from [GitHub Releases](https://github.c
 
 ## Build from Source
 
-1. Install Xcode 16+ and Homebrew dependencies:
+1. Install Xcode 16+ and build-time tools (`cmake`, `ninja`, and `xcodegen`; `freerdp` from Homebrew is only needed if you run `xcodebuild test` without first running `scripts/build-deps.sh`):
 
 ```bash
-brew install freerdp xcodegen
+brew install cmake ninja xcodegen
 ```
 
-2. Generate the Xcode project and run all 73 unit tests (with warnings treated as errors):
+2. Build the self-contained macOS 14.0+ OpenSSL & FreeRDP 3 dependencies, generate the Xcode project, and run all 73 unit tests (with warnings treated as errors):
 
 ```bash
+bash scripts/build-deps.sh
 xcodegen generate
 xcodebuild -project WinInMac.xcodeproj -scheme WinInMac -destination 'platform=macOS,arch=arm64' SWIFT_TREAT_WARNINGS_AS_ERRORS=YES test
 ```
 
-3. Bundle the standalone `.app` (collects FreeRDP & FFmpeg dylibs, embeds `WinInMacAppProxy`, ad-hoc signs, and packages a `.dmg`):
+3. Bundle the standalone `.app` (automatically builds/reuses `build/deps/prefix`, bundles minimal `macos 14.0+` dylibs, embeds `WinInMacAppProxy`, ad-hoc signs, audits compatibility, and packages a `.dmg`):
 
 ```bash
 bash scripts/bundle-app.sh
