@@ -326,6 +326,7 @@ public final class RDPSessionController: ObservableObject {
     public var onRailZOrderChanged: ((UInt32, [UInt32]) -> Void)?
     public var onRailWindowIconUpdated: ((UInt32, CGImage, Bool) -> Void)?
     public var onRailAppIdReceived: ((UInt32, String) -> Void)?
+    public var onRailExecResult: ((UInt16, UInt32, String) -> Void)?
     public var onRailShortcutMappingChanged: ((Bool) -> Void)?
     public var onRailCursorUpdated: ((RemoteCursorState) -> Void)?
 
@@ -890,17 +891,18 @@ public final class RDPSessionController: ObservableObject {
 
     public func executeRemoteApp(_ app: RemoteAppDefinition) {
         guard let session = rdpSession, sessionState.isConnected, launchMode.isRemoteApp else { return }
+        let resolvedApp = app.normalizedForExecution()
         railExecError = nil
-        let sent = app.program.withCString { progC in
-            app.workingDirectory.withCString { dirC in
-                app.arguments.withCString { argsC in
+        let sent = resolvedApp.program.withCString { progC in
+            resolvedApp.workingDirectory.withCString { dirC in
+                resolvedApp.arguments.withCString { argsC in
                     wim_rdp_rail_execute(session, progC, dirC, argsC)
                 }
             }
         }
         AppLogger.rdp.info("RAIL ClientExecute sent=\(sent, privacy: .public)")
         if !sent {
-            railExecError = RailExecError(execResult: 0x0006, rawResult: 0, exeOrFile: app.program)
+            railExecError = RailExecError(execResult: 0x0006, rawResult: 0, exeOrFile: resolvedApp.program)
         }
     }
 
@@ -1467,7 +1469,7 @@ public final class RDPSessionController: ObservableObject {
             }
         }
 
-        let appSpec = launchMode.remoteApp
+        let appSpec = isReconnectAttempt ? nil : launchMode.remoteApp?.normalizedForExecution()
         let railProgram = appSpec?.program ?? ""
         let railWorkDir = appSpec?.workingDirectory ?? ""
         let railArgs = appSpec?.arguments ?? ""
@@ -1699,6 +1701,7 @@ public final class RDPSessionController: ObservableObject {
             AppLogger.rdp.error("RemoteApp execute failed code=\(execResult, privacy: .public) raw=\(rawResult, privacy: .public)")
             railExecError = RailExecError(execResult: execResult, rawResult: rawResult, exeOrFile: exeOrFile)
         }
+        onRailExecResult?(execResult, rawResult, exeOrFile)
     }
 
     private func handleRailWindowState(_ update: RailWindowUpdatePayload) {

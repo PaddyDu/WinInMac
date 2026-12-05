@@ -392,9 +392,15 @@ public final class RailSessionCoordinator {
     private var isClosed = false
     private let onClosed: (UUID) -> Void
 
+    private struct PendingAppLaunch {
+        let app: RemoteAppDefinition
+        let shouldRemember: Bool
+    }
+
     private var currentCursorState: RemoteCursorState = .defaultArrow
     private var launchedApps: [String: RemoteAppDefinition] = [:]
     private var lastLaunchedAppKey: String?
+    private var pendingAppLaunches: [PendingAppLaunch] = []
     private var windowAppKeys: [UInt32: String] = [:]
     private var windowAppIds: [UInt32: String] = [:]
     private var windowIcons: [UInt32: (image: CGImage, isBig: Bool)] = [:]
@@ -404,6 +410,7 @@ public final class RailSessionCoordinator {
     public init(
         profile: ConnectionProfile,
         initialApp: RemoteAppDefinition,
+        rememberInitialApp: Bool = true,
         onProfileUpdated: @escaping (ConnectionProfile) -> Void,
         onClosed: @escaping (UUID) -> Void
     ) {
@@ -413,16 +420,18 @@ public final class RailSessionCoordinator {
         self.onProfileUpdated = onProfileUpdated
         self.onClosed = onClosed
 
+        let resolvedInitial = initialApp.normalizedForExecution()
         self.sessionController = RDPSessionController(
             profile: profile,
-            launchMode: .remoteApp(initialApp),
+            launchMode: .remoteApp(resolvedInitial),
             onProfileUpdated: onProfileUpdated
         )
         self.sessionController.railShortcutTranslator = sharedShortcutTranslator
 
-        let initialKey = initialApp.stableAppKey
-        self.launchedApps[initialKey] = initialApp
+        let initialKey = resolvedInitial.stableAppKey
+        self.launchedApps[initialKey] = resolvedInitial
         self.lastLaunchedAppKey = initialKey
+        self.pendingAppLaunches.append(PendingAppLaunch(app: resolvedInitial, shouldRemember: rememberInitialApp))
 
         wireControllerCallbacks()
         self.menuBarController = RailMenuBarController(coordinator: self)
@@ -471,13 +480,16 @@ public final class RailSessionCoordinator {
 
         let launcherView = RemoteAppLauncherSheet(
             profile: sessionController.profile,
-            onLaunch: { [weak self] updatedProfile, selectedApp in
+            onLaunch: { [weak self] updatedProfile, selectedApp, rememberInHistory in
                 guard let self else { return }
                 self.closeLauncherWindow()
                 if updatedProfile != self.sessionController.profile {
                     self.sessionController.updateProfileSettings(updatedProfile)
                 }
-                self.executeApp(selectedApp)
+                self.executeApp(selectedApp, rememberInHistory: rememberInHistory)
+            },
+            onProfileChanged: { [weak self] updatedProfile in
+                self?.sessionController.updateProfileSettings(updatedProfile)
             },
             onCancel: { [weak self] in
                 self?.closeLauncherWindow()
@@ -500,10 +512,7 @@ public final class RailSessionCoordinator {
     }
 
     public func launchFromMenu(_ app: RemoteAppDefinition) {
-        var updated = sessionController.profile
-        updated.recordRemoteAppLaunch(app)
-        sessionController.updateProfileSettings(updated)
-        executeApp(app)
+        executeApp(app, rememberInHistory: true)
     }
 
     public func openControlCenter() {
@@ -545,21 +554,75 @@ public final class RailSessionCoordinator {
         return true
     }
 
-    public func executeApp(_ app: RemoteAppDefinition) {
-        let key = app.stableAppKey
-        launchedApps[key] = app
+    public func executeApp(_ app: RemoteAppDefinition, rememberInHistory: Bool = true) {
+        let resolved = app.normalizedForExecution()
+        let key = resolved.stableAppKey
+        launchedApps[key] = resolved
         lastLaunchedAppKey = key
+        enqueuePendingLaunch(resolved, rememberInHistory: rememberInHistory)
 
         if sessionController.sessionState.isConnected {
-            sessionController.executeRemoteApp(app)
+            sessionController.executeRemoteApp(resolved)
+            if sessionController.railExecError != nil, !pendingAppLaunches.isEmpty {
+                pendingAppLaunches.removeLast()
+            }
         } else {
             sessionController.reconnectNow()
         }
         focusMostRecentWindow()
     }
 
-    public func launchAdditionalApp(_ app: RemoteAppDefinition) {
-        executeApp(app)
+    public func launchAdditionalApp(_ app: RemoteAppDefinition, rememberInHistory: Bool = true) {
+        executeApp(app, rememberInHistory: rememberInHistory)
+    }
+
+    internal func enqueuePendingLaunchForTesting(_ app: RemoteAppDefinition, rememberInHistory: Bool) {
+        let resolved = app.normalizedForExecution()
+        let key = resolved.stableAppKey
+        launchedApps[key] = resolved
+        lastLaunchedAppKey = key
+        enqueuePendingLaunch(resolved, rememberInHistory: rememberInHistory)
+    }
+
+    private func enqueuePendingLaunch(_ app: RemoteAppDefinition, rememberInHistory: Bool) {
+        pendingAppLaunches.append(PendingAppLaunch(app: app, shouldRemember: rememberInHistory))
+        if pendingAppLaunches.count > 16 {
+            pendingAppLaunches.removeFirst(pendingAppLaunches.count - 16)
+        }
+    }
+
+    internal func handleRailExecResult(execResult: UInt16, exeOrFile: String) {
+        guard !isClosed else { return }
+
+        let matched: PendingAppLaunch?
+        let trimmedExe = exeOrFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedExe.isEmpty,
+           let idx = pendingAppLaunches.firstIndex(where: { pending in
+               pending.app.program.caseInsensitiveCompare(trimmedExe) == .orderedSame
+                   || RemoteAppDefinition.normalizeAppKey(program: trimmedExe) == pending.app.stableAppKey
+           }) {
+            matched = pendingAppLaunches.remove(at: idx)
+        } else if !pendingAppLaunches.isEmpty {
+            matched = pendingAppLaunches.removeFirst()
+        } else {
+            matched = nil
+        }
+
+        if execResult == 0 {
+            if let matched, matched.shouldRemember {
+                var updated = sessionController.profile
+                updated.recordRemoteAppLaunch(matched.app)
+                sessionController.updateProfileSettings(updated)
+            }
+        } else if let matched {
+            let key = matched.app.stableAppKey
+            if !windowAppKeys.values.contains(key) {
+                launchedApps.removeValue(forKey: key)
+                if lastLaunchedAppKey == key {
+                    lastLaunchedAppKey = nil
+                }
+            }
+        }
     }
 
     public func hasVisibleWindow(forAppKey appKey: String) -> Bool {
@@ -644,11 +707,20 @@ public final class RailSessionCoordinator {
 
         for wc in windowControllers.values {
             wc.window?.delegate = nil
+            wc.surfaceView.inputDelegate = nil
             wc.window?.orderOut(nil)
             wc.window?.close()
         }
         windowControllers.removeAll()
         visibleWindowCount = 0
+        launchedApps.removeAll()
+        lastLaunchedAppKey = nil
+        pendingAppLaunches.removeAll()
+        windowAppKeys.removeAll()
+        windowAppIds.removeAll()
+        windowIcons.removeAll()
+        appIcons.removeAll()
+        requestedAppIdWindows.removeAll()
 
         DockProxyManager.shared.terminateAllProxies(for: sessionController.profile.id)
 
@@ -657,6 +729,7 @@ public final class RailSessionCoordinator {
         sessionController.onRailZOrderChanged = nil
         sessionController.onRailWindowIconUpdated = nil
         sessionController.onRailAppIdReceived = nil
+        sessionController.onRailExecResult = nil
         sessionController.onRailShortcutMappingChanged = nil
         sessionController.onRailCursorUpdated = nil
         cancellables.removeAll()
@@ -681,6 +754,9 @@ public final class RailSessionCoordinator {
         }
         sessionController.onRailAppIdReceived = { [weak self] windowId, appId in
             self?.handleRailAppIdReceived(windowId: windowId, appId: appId)
+        }
+        sessionController.onRailExecResult = { [weak self] execResult, _, exeOrFile in
+            self?.handleRailExecResult(execResult: execResult, exeOrFile: exeOrFile)
         }
         sessionController.onRailShortcutMappingChanged = { [weak self] enabled in
             guard let self else { return }
@@ -937,16 +1013,16 @@ public final class RailSessionCoordinator {
                     shortcutMappingEnabled: sessionController.profile.shortcutMappingEnabled,
                     inputDelegate: self,
                     onBecameKey: { [weak self] winId in
-                        guard let self else { return }
+                        guard let self, !self.isClosed else { return }
                         SessionWindowManager.shared.setFocused(profileID: self.sessionController.profile.id)
                         self.sessionController.syncKeyboardLockState()
                         self.sessionController.syncClipboardFromMacIfNeeded()
                         self.sessionController.activateRailWindow(winId, enabled: true)
                     },
                     onResignedKey: { [weak self] _ in
-                        guard let self else { return }
+                        guard let self, !self.isClosed else { return }
                         DispatchQueue.main.async { [weak self] in
-                            guard let self else { return }
+                            guard let self, !self.isClosed else { return }
                             let keyWin = NSApp.keyWindow
                             let stillInsideRail = self.windowControllers.values.contains { $0.window === keyWin }
                             if !stillInsideRail {
@@ -1043,7 +1119,7 @@ public final class RailSessionCoordinator {
             launchedApps[derivedKey] = RemoteAppDefinition(
                 name: displayName,
                 program: appId
-            )
+            ).normalizedForExecution()
         }
         if let model = sessionController.railWindows[windowId],
            model.isDockEligibleAppWindow,

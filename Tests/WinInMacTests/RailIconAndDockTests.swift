@@ -328,4 +328,220 @@ final class RailIconAndDockTests: XCTestCase {
         XCTAssertEqual(quick[0].stableAppKey, "notepad.exe")
         XCTAssertEqual(quick[1].stableAppKey, "calc.exe")
     }
+
+    @MainActor
+    func testDisconnectAllRemoteAppsClosesEveryActiveRailCoordinatorAndClearsState() {
+        let manager = SessionWindowManager()
+        let profileA = ConnectionProfile(name: "主机 A", host: "10.0.0.10", username: "Admin")
+        let profileB = ConnectionProfile(name: "主机 B", host: "10.0.0.11", username: "Admin")
+        let notepad = RemoteAppDefinition.builtInPresets[0]
+        let calc = RemoteAppDefinition.builtInPresets[3]
+
+        let coordA = manager.createAndRegisterRailCoordinatorForTesting(profile: profileA, app: notepad)
+        let coordB = manager.createAndRegisterRailCoordinatorForTesting(profile: profileB, app: calc)
+        defer {
+            coordA.closeAll()
+            coordB.closeAll()
+            DockProxyHostBridge.shared.pendingPasswordLaunch = nil
+        }
+
+        DockProxyHostBridge.shared.pendingPasswordLaunch = PendingDockLaunchRequest(profile: profileA, app: notepad)
+
+        var completionCalled = false
+        let didDisconnect = manager.disconnectAllRemoteApps {
+            completionCalled = true
+        }
+
+        XCTAssertTrue(didDisconnect)
+        XCTAssertTrue(completionCalled)
+        XCTAssertTrue(manager.activeRailCoordinators.isEmpty)
+        XCTAssertEqual(manager.activeMode(for: profileA.id), .none)
+        XCTAssertEqual(manager.activeMode(for: profileB.id), .none)
+        XCTAssertNil(manager.status(for: profileA.id))
+        XCTAssertNil(manager.status(for: profileB.id))
+        XCTAssertNil(DockProxyHostBridge.shared.pendingPasswordLaunch)
+
+        var secondCompletionCalled = false
+        let secondDidDisconnect = manager.disconnectAllRemoteApps {
+            secondCompletionCalled = true
+        }
+        XCTAssertFalse(secondDidDisconnect)
+        XCTAssertTrue(secondCompletionCalled)
+    }
+
+    @MainActor
+    func testFocusDesktopDisconnectsActiveRemoteApps() {
+        let manager = SessionWindowManager()
+        let profileA = ConnectionProfile(name: "桌面主机", host: "10.0.0.20", username: "Admin")
+        let profileB = ConnectionProfile(name: "应用主机", host: "10.0.0.21", username: "Admin")
+        _ = manager.createAndRegisterDesktopControllerForTesting(profile: profileA)
+        let railCoord = manager.createAndRegisterRailCoordinatorForTesting(
+            profile: profileB,
+            app: RemoteAppDefinition.builtInPresets[0]
+        )
+        defer {
+            manager.disconnect(for: profileA.id)
+            railCoord.closeAll()
+        }
+
+        let focused = manager.focusDesktop(for: profileA.id)
+        XCTAssertTrue(focused)
+        XCTAssertEqual(manager.activeMode(for: profileA.id), .desktop)
+        XCTAssertTrue(manager.activeRailCoordinators.isEmpty)
+        XCTAssertEqual(manager.activeMode(for: profileB.id), .none)
+    }
+
+    func testDockProxyEventDecisionPreventsHijackingDesktopMode() {
+        XCTAssertEqual(
+            DockProxyHostBridge.decideProxyEvent(
+                action: "activate",
+                hasActiveRailForProfile: true,
+                hasAnyActiveDesktop: true,
+                hasMatchedProfileWithProgram: true,
+                isTerminatingProxy: true
+            ),
+            .terminateOrphanedProxy
+        )
+        XCTAssertEqual(
+            DockProxyHostBridge.decideProxyEvent(
+                action: "launch",
+                hasActiveRailForProfile: false,
+                hasAnyActiveDesktop: true,
+                hasMatchedProfileWithProgram: true,
+                isTerminatingProxy: true
+            ),
+            .terminateOrphanedProxy
+        )
+        XCTAssertEqual(
+            DockProxyHostBridge.decideProxyEvent(
+                action: "activate",
+                hasActiveRailForProfile: false,
+                hasAnyActiveDesktop: true,
+                hasMatchedProfileWithProgram: true,
+                isTerminatingProxy: false
+            ),
+            .terminateOrphanedProxy
+        )
+        XCTAssertEqual(
+            DockProxyHostBridge.decideProxyEvent(
+                action: "focusWindow",
+                hasActiveRailForProfile: false,
+                hasAnyActiveDesktop: true,
+                hasMatchedProfileWithProgram: true,
+                isTerminatingProxy: false
+            ),
+            .terminateOrphanedProxy
+        )
+        XCTAssertEqual(
+            DockProxyHostBridge.decideProxyEvent(
+                action: "activate",
+                hasActiveRailForProfile: true,
+                hasAnyActiveDesktop: false,
+                hasMatchedProfileWithProgram: true,
+                isTerminatingProxy: false
+            ),
+            .focusRailApp
+        )
+        XCTAssertEqual(
+            DockProxyHostBridge.decideProxyEvent(
+                action: "activate",
+                hasActiveRailForProfile: false,
+                hasAnyActiveDesktop: false,
+                hasMatchedProfileWithProgram: true,
+                isTerminatingProxy: false
+            ),
+            .launchOrPrompt
+        )
+        XCTAssertEqual(
+            DockProxyHostBridge.decideProxyEvent(
+                action: "launch",
+                hasActiveRailForProfile: false,
+                hasAnyActiveDesktop: true,
+                hasMatchedProfileWithProgram: true,
+                isTerminatingProxy: false
+            ),
+            .launchOrPrompt
+        )
+        XCTAssertEqual(
+            DockProxyHostBridge.decideProxyEvent(
+                action: "quit",
+                hasActiveRailForProfile: false,
+                hasAnyActiveDesktop: false,
+                hasMatchedProfileWithProgram: true,
+                isTerminatingProxy: false
+            ),
+            .terminateOrphanedProxy
+        )
+    }
+
+    @MainActor
+    func testDockProxyManagerMarksTerminatingPID() {
+        let manager = DockProxyManager.shared
+        let syntheticPID: pid_t = 999_999
+        manager.markProxyTerminating(pid: syntheticPID)
+        XCTAssertTrue(manager.isProxyTerminating(pid: syntheticPID))
+        XCTAssertFalse(manager.isProxyTerminating(pid: 0))
+        XCTAssertFalse(manager.isProxyTerminating(pid: 999_998))
+    }
+
+    func testPackagedAUMIDNormalizationAndStableKey() throws {
+        let aumid = "OpenAI.Codex_2p2nqsd0c76g0!App"
+        XCTAssertTrue(RemoteAppDefinition.isPackagedAUMID(aumid))
+        XCTAssertFalse(RemoteAppDefinition.isPackagedAUMID(#"C:\Windows\System32\notepad.exe"#))
+        XCTAssertFalse(RemoteAppDefinition.isPackagedAUMID("||excel"))
+        XCTAssertFalse(RemoteAppDefinition.isPackagedAUMID("notepad.exe"))
+
+        let rawDef = RemoteAppDefinition(name: "Codex", program: aumid)
+        let normalized = rawDef.normalizedForExecution()
+        XCTAssertEqual(normalized.program, #"C:\Windows\explorer.exe"#)
+        XCTAssertEqual(normalized.arguments, #"shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App"#)
+        XCTAssertEqual(normalized.stableAppKey, "openai.codex_2p2nqsd0c76g0!app")
+        XCTAssertNotEqual(normalized.stableAppKey, "explorer.exe")
+        XCTAssertEqual(normalized.shortDisplayHint, aumid)
+
+        XCTAssertEqual(
+            RemoteAppDefinition.derivedDisplayName(fromTitle: "", fallbackProgram: aumid),
+            "Codex"
+        )
+
+        let resolved = try XCTUnwrap(RemoteAppCommandResolver.resolve(aumid))
+        XCTAssertEqual(resolved.program, #"C:\Windows\explorer.exe"#)
+        XCTAssertEqual(resolved.arguments, #"shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App"#)
+        XCTAssertEqual(resolved.name, "Codex")
+    }
+
+    @MainActor
+    func testRailHistoryRecordsOnlyOnExecSuccessAndSkipsFailures() {
+        let badApp = RemoteAppDefinition(name: "badcmd", program: "badcmd.exe")
+        let notepad = RemoteAppDefinition.builtInPresets[0]
+        let calc = RemoteAppDefinition.builtInPresets[3]
+
+        var latestProfile = ConnectionProfile(name: "云办公", host: "10.0.0.30", username: "Admin")
+        let coordinator = RailSessionCoordinator(
+            profile: latestProfile,
+            initialApp: badApp,
+            rememberInitialApp: true,
+            onProfileUpdated: { updated in
+                latestProfile = updated
+            },
+            onClosed: { _ in }
+        )
+        defer {
+            coordinator.closeAll()
+        }
+
+        coordinator.handleRailExecResult(execResult: 0x0005, exeOrFile: "badcmd.exe")
+        XCTAssertTrue(latestProfile.savedRemoteApps.isEmpty)
+        XCTAssertTrue(coordinator.sessionController.profile.savedRemoteApps.isEmpty)
+
+        coordinator.enqueuePendingLaunchForTesting(notepad, rememberInHistory: true)
+        coordinator.handleRailExecResult(execResult: 0, exeOrFile: #"C:\Windows\System32\notepad.exe"#)
+        XCTAssertEqual(latestProfile.savedRemoteApps.count, 1)
+        XCTAssertEqual(latestProfile.savedRemoteApps.first?.stableAppKey, "notepad.exe")
+
+        coordinator.enqueuePendingLaunchForTesting(calc, rememberInHistory: false)
+        coordinator.handleRailExecResult(execResult: 0, exeOrFile: #"C:\Windows\System32\calc.exe"#)
+        XCTAssertEqual(latestProfile.savedRemoteApps.count, 1)
+        XCTAssertEqual(latestProfile.savedRemoteApps.first?.stableAppKey, "notepad.exe")
+    }
 }

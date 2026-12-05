@@ -10,6 +10,7 @@ private enum ProxyNotification {
     static let hostBundleIdentifier = "io.github.wininmac.app"
     static let proxyEventName = Notification.Name("io.github.wininmac.proxy.event")
     static let hostReadyName = Notification.Name("io.github.wininmac.host.ready")
+    static let hostTerminateAllName = Notification.Name("io.github.wininmac.host.terminateAll")
 
     static func hostEventName(profileID: String, appKey: String) -> Notification.Name {
         Notification.Name("io.github.wininmac.host.event.\(profileID).\(appKey)")
@@ -36,6 +37,7 @@ private final class AppProxyDelegate: NSObject, NSApplicationDelegate {
     private var quitFallbackWorkItem: DispatchWorkItem?
     private var hostReadyObserver: NSObjectProtocol?
     private var hostEventObserver: NSObjectProtocol?
+    private var hostTerminateAllObserver: NSObjectProtocol?
     private var lastActivateSentAt: Date = .distantPast
 
     override init() {
@@ -85,6 +87,10 @@ private final class AppProxyDelegate: NSObject, NSApplicationDelegate {
         if let obs = hostReadyObserver {
             DistributedNotificationCenter.default().removeObserver(obs)
             hostReadyObserver = nil
+        }
+        if let obs = hostTerminateAllObserver {
+            DistributedNotificationCenter.default().removeObserver(obs)
+            hostTerminateAllObserver = nil
         }
         hostExitSource?.cancel()
         hostExitSource = nil
@@ -188,6 +194,25 @@ private final class AppProxyDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] notification in
             self?.handleHostNotification(notification)
+        }
+
+        hostTerminateAllObserver = DistributedNotificationCenter.default().addObserver(
+            forName: ProxyNotification.hostTerminateAllName,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let self else { return }
+            if let targetProfileID = notification.userInfo?["profileID"] as? String,
+               !targetProfileID.isEmpty,
+               targetProfileID.caseInsensitiveCompare(self.profileID) != .orderedSame {
+                return
+            }
+            self.allowTerminate = true
+            self.coldLaunchTimeoutWorkItem?.cancel()
+            self.coldLaunchTimeoutWorkItem = nil
+            self.quitFallbackWorkItem?.cancel()
+            self.quitFallbackWorkItem = nil
+            NSApp.terminate(nil)
         }
     }
 

@@ -80,7 +80,48 @@ public final class SessionWindowManager: ObservableObject {
 
     public func focusDesktop(for profileID: UUID) -> Bool {
         guard let existing = activeControllers[profileID] else { return false }
+        if !activeRailCoordinators.isEmpty {
+            _ = disconnectAllRemoteApps()
+        }
         existing.focusWindow()
+        return true
+    }
+
+    @discardableResult
+    public func disconnectAllRemoteApps(onAllTeardownsComplete: (@MainActor @Sendable () -> Void)? = nil) -> Bool {
+        DockProxyHostBridge.shared.pendingPasswordLaunch = nil
+        let coordinators = Array(activeRailCoordinators.values)
+        DockProxyManager.shared.terminateAllProxies(immediately: true)
+
+        guard !coordinators.isEmpty else {
+            onAllTeardownsComplete?()
+            return false
+        }
+
+        @MainActor
+        final class RemainingGate {
+            var remaining: Int
+            let onComplete: (@MainActor @Sendable () -> Void)?
+
+            init(count: Int, onComplete: (@MainActor @Sendable () -> Void)?) {
+                self.remaining = count
+                self.onComplete = onComplete
+            }
+
+            func completeOne() {
+                remaining -= 1
+                if remaining == 0 {
+                    onComplete?()
+                }
+            }
+        }
+
+        let gate = RemainingGate(count: coordinators.count, onComplete: onAllTeardownsComplete)
+        for coordinator in coordinators {
+            coordinator.closeAll {
+                gate.completeOne()
+            }
+        }
         return true
     }
 
@@ -152,28 +193,26 @@ public final class SessionWindowManager: ObservableObject {
         onProfileUpdated: @escaping (ConnectionProfile) -> Void
     ) {
         if let existing = activeControllers[profile.id] {
+            _ = disconnectAllRemoteApps()
             existing.focusWindow()
             return
         }
 
-        var teardownWaiter: ((@escaping @MainActor @Sendable () -> Void) -> Void)?
-        if let existingRail = activeRailCoordinators[profile.id] {
-            var completed = false
-            var pendingContinuation: (@MainActor @Sendable () -> Void)?
-            existingRail.closeAll {
-                completed = true
-                let cont = pendingContinuation
-                pendingContinuation = nil
-                cont?()
-            }
-            teardownWaiter = { cont in
-                if completed {
-                    cont()
-                } else {
-                    pendingContinuation = cont
-                }
-            }
+        var completed = false
+        var pendingContinuation: (@MainActor @Sendable () -> Void)?
+        let hadActiveRemoteApps = disconnectAllRemoteApps {
+            completed = true
+            let cont = pendingContinuation
+            pendingContinuation = nil
+            cont?()
         }
+        let teardownWaiter: ((@escaping @MainActor @Sendable () -> Void) -> Void)? = hadActiveRemoteApps ? { cont in
+            if completed {
+                cont()
+            } else {
+                pendingContinuation = cont
+            }
+        } : nil
 
         let controller = RDPSessionController(
             profile: profile,
@@ -184,21 +223,28 @@ public final class SessionWindowManager: ObservableObject {
         }
         observeSession(controller: controller, for: profile.id)
 
+        weak var createdController: RemoteSessionWindowController?
         let windowController = RemoteSessionWindowController(
             sessionController: controller,
             onProfileUpdated: onProfileUpdated,
             onWindowClosed: { [weak self] closedId in
-                self?.activeControllers.removeValue(forKey: closedId)
-                self?.cleanupObservationsIfIdle(for: closedId)
+                guard let self else { return }
+                if let createdController, self.activeControllers[closedId] === createdController {
+                    self.activeControllers.removeValue(forKey: closedId)
+                } else if createdController == nil {
+                    self.activeControllers.removeValue(forKey: closedId)
+                }
+                self.cleanupObservationsIfIdle(for: closedId)
             }
         )
+        createdController = windowController
         activeControllers[profile.id] = windowController
         sessionStates[profile.id] = controller.sessionState
         focusedProfileID = profile.id
         windowController.focusWindow()
 
         if let teardownWaiter {
-            runAfterTeardown(teardownWaiter) { [weak self, weak windowController] in
+            runAfterTeardown(teardownWaiter, timeoutSeconds: 1.5) { [weak self, weak windowController] in
                 guard let self,
                       let windowController,
                       !windowController.isClosed,
@@ -216,10 +262,12 @@ public final class SessionWindowManager: ObservableObject {
         profile: ConnectionProfile,
         password: String,
         app: RemoteAppDefinition,
+        rememberInHistory: Bool = true,
         onProfileUpdated: @escaping (ConnectionProfile) -> Void
     ) {
+        let resolvedApp = app.normalizedForExecution()
         if let existingRail = activeRailCoordinators[profile.id] {
-            existingRail.executeApp(app)
+            existingRail.executeApp(resolvedApp, rememberInHistory: rememberInHistory)
             return
         }
 
@@ -242,15 +290,23 @@ public final class SessionWindowManager: ObservableObject {
             }
         }
 
+        weak var createdCoordinator: RailSessionCoordinator?
         let coordinator = RailSessionCoordinator(
             profile: profile,
-            initialApp: app,
+            initialApp: resolvedApp,
+            rememberInitialApp: rememberInHistory,
             onProfileUpdated: onProfileUpdated,
             onClosed: { [weak self] closedId in
-                self?.activeRailCoordinators.removeValue(forKey: closedId)
-                self?.cleanupObservationsIfIdle(for: closedId)
+                guard let self else { return }
+                if let createdCoordinator, self.activeRailCoordinators[closedId] === createdCoordinator {
+                    self.activeRailCoordinators.removeValue(forKey: closedId)
+                } else if createdCoordinator == nil {
+                    self.activeRailCoordinators.removeValue(forKey: closedId)
+                }
+                self.cleanupObservationsIfIdle(for: closedId)
             }
         )
+        createdCoordinator = coordinator
         if teardownWaiter != nil {
             coordinator.sessionController.prepareForDeferredConnect()
         }
@@ -260,7 +316,7 @@ public final class SessionWindowManager: ObservableObject {
         focusedProfileID = profile.id
 
         if let teardownWaiter {
-            runAfterTeardown(teardownWaiter) { [weak self, weak coordinator] in
+            runAfterTeardown(teardownWaiter, timeoutSeconds: 1.5) { [weak self, weak coordinator] in
                 guard let self,
                       let coordinator,
                       self.activeRailCoordinators[profile.id] === coordinator else {
@@ -314,6 +370,59 @@ public final class SessionWindowManager: ObservableObject {
 
     public func notifyThumbnailUpdated() {
         thumbnailRevision &+= 1
+    }
+
+    @discardableResult
+    internal func createAndRegisterRailCoordinatorForTesting(
+        profile: ConnectionProfile,
+        app: RemoteAppDefinition
+    ) -> RailSessionCoordinator {
+        weak var createdCoordinator: RailSessionCoordinator?
+        let coordinator = RailSessionCoordinator(
+            profile: profile,
+            initialApp: app,
+            onProfileUpdated: { _ in },
+            onClosed: { [weak self] closedId in
+                guard let self else { return }
+                if let createdCoordinator, self.activeRailCoordinators[closedId] === createdCoordinator {
+                    self.activeRailCoordinators.removeValue(forKey: closedId)
+                } else if createdCoordinator == nil {
+                    self.activeRailCoordinators.removeValue(forKey: closedId)
+                }
+                self.cleanupObservationsIfIdle(for: closedId)
+            }
+        )
+        createdCoordinator = coordinator
+        observeSession(controller: coordinator.sessionController, for: profile.id)
+        activeRailCoordinators[profile.id] = coordinator
+        sessionStates[profile.id] = coordinator.sessionController.sessionState
+        return coordinator
+    }
+
+    @discardableResult
+    internal func createAndRegisterDesktopControllerForTesting(
+        profile: ConnectionProfile
+    ) -> RemoteSessionWindowController {
+        let session = RDPSessionController(profile: profile, onProfileUpdated: { _ in })
+        weak var createdController: RemoteSessionWindowController?
+        let windowController = RemoteSessionWindowController(
+            sessionController: session,
+            onProfileUpdated: { _ in },
+            onWindowClosed: { [weak self] closedId in
+                guard let self else { return }
+                if let createdController, self.activeControllers[closedId] === createdController {
+                    self.activeControllers.removeValue(forKey: closedId)
+                } else if createdController == nil {
+                    self.activeControllers.removeValue(forKey: closedId)
+                }
+                self.cleanupObservationsIfIdle(for: closedId)
+            }
+        )
+        createdController = windowController
+        observeSession(controller: session, for: profile.id)
+        activeControllers[profile.id] = windowController
+        sessionStates[profile.id] = session.sessionState
+        return windowController
     }
 }
 
@@ -675,7 +784,7 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
 
         let sheetView = RemoteAppLauncherSheet(
             profile: sessionController.profile,
-            onLaunch: { [weak self] updatedProfile, selectedApp in
+            onLaunch: { [weak self] updatedProfile, selectedApp, rememberInHistory in
                 guard let self else { return }
                 if let sheet = self.launcherSheetWindow {
                     hostWindow.endSheet(sheet)
@@ -692,8 +801,12 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
                     profile: updatedProfile,
                     password: password,
                     app: selectedApp,
+                    rememberInHistory: rememberInHistory,
                     onProfileUpdated: self.onProfileUpdated
                 )
+            },
+            onProfileChanged: { [weak self] updatedProfile in
+                self?.sessionController.updateProfileSettings(updatedProfile)
             },
             onCancel: { [weak self] in
                 guard let self, let sheet = self.launcherSheetWindow else { return }

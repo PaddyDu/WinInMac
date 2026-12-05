@@ -5,7 +5,8 @@ public struct RemoteAppLauncherSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var editableProfile: ConnectionProfile
-    let onLaunch: (ConnectionProfile, RemoteAppDefinition) -> Void
+    let onLaunch: (ConnectionProfile, RemoteAppDefinition, Bool) -> Void
+    let onProfileChanged: ((ConnectionProfile) -> Void)?
     let onCancel: (() -> Void)?
 
     @State private var runCommand: String = ""
@@ -17,11 +18,13 @@ public struct RemoteAppLauncherSheet: View {
 
     public init(
         profile: ConnectionProfile,
-        onLaunch: @escaping (ConnectionProfile, RemoteAppDefinition) -> Void,
+        onLaunch: @escaping (ConnectionProfile, RemoteAppDefinition, Bool) -> Void,
+        onProfileChanged: ((ConnectionProfile) -> Void)? = nil,
         onCancel: (() -> Void)? = nil
     ) {
         _editableProfile = State(initialValue: profile)
         self.onLaunch = onLaunch
+        self.onProfileChanged = onProfileChanged
         self.onCancel = onCancel
     }
 
@@ -281,6 +284,7 @@ public struct RemoteAppLauncherSheet: View {
             if isSaved && hoveredAppId == app.id {
                 Button {
                     editableProfile.savedRemoteApps.removeAll { $0.id == app.id }
+                    onProfileChanged?(editableProfile)
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
@@ -330,10 +334,7 @@ public struct RemoteAppLauncherSheet: View {
     }
 
     private func launchApp(_ app: RemoteAppDefinition, recordInHistory: Bool) {
-        if recordInHistory {
-            editableProfile.recordRemoteAppLaunch(app)
-        }
         dismiss()
-        onLaunch(editableProfile, app)
+        onLaunch(editableProfile, app.normalizedForExecution(), recordInHistory)
     }
 }

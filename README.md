@@ -112,7 +112,7 @@ Download the latest `WinInMac-arm64.dmg` from [GitHub Releases](https://github.c
 brew install freerdp xcodegen
 ```
 
-2. Generate the Xcode project and run all 67 unit tests (with warnings treated as errors):
+2. Generate the Xcode project and run all 73 unit tests (with warnings treated as errors):
 
 ```bash
 xcodegen generate

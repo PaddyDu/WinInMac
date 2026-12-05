@@ -112,7 +112,7 @@ Start-Process reg -Verb RunAs -ArgumentList 'add "HKLM\SOFTWARE\Microsoft\Window
 brew install freerdp xcodegen
 ```
 
-2. 生成 Xcode 工程并运行全部 67 项单元测试（将编译警告视为错误）：
+2. 生成 Xcode 工程并运行全部 73 项单元测试（将编译警告视为错误）：
 
 ```bash
 xcodegen generate

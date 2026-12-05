@@ -157,21 +157,32 @@ public enum RemoteAppCommandResolver {
 
         // 1. Saved / recent user apps take priority.
         if let saved = savedApps.first(where: { candidate in
-            let candKey = candidate.stableAppKey
+            let normalized = candidate.normalizedForExecution()
+            let candKey = normalized.stableAppKey
             let candStem = candKey.hasSuffix(".exe") ? String(candKey.dropLast(4)) : candKey
-            return candidate.name.caseInsensitiveCompare(exe) == .orderedSame
+            return normalized.name.caseInsensitiveCompare(exe) == .orderedSame
+                || normalized.program.caseInsensitiveCompare(exe) == .orderedSame
                 || candidate.program.caseInsensitiveCompare(exe) == .orderedSame
                 || candKey == lowerExe
                 || candStem == stem
         }) {
+            let normalizedSaved = saved.normalizedForExecution()
+            let resolvedArgs: String
+            if args.isEmpty {
+                resolvedArgs = normalizedSaved.arguments
+            } else if let aumid = RemoteAppDefinition.extractAUMIDFromShellArgs(normalizedSaved.arguments) {
+                resolvedArgs = "shell:AppsFolder\\\(aumid) \(args)"
+            } else {
+                resolvedArgs = args
+            }
             return RemoteAppDefinition(
-                id: args.isEmpty ? saved.id : UUID(),
-                name: saved.name,
-                program: saved.program,
-                arguments: args.isEmpty ? saved.arguments : args,
-                workingDirectory: saved.workingDirectory,
-                symbolName: saved.symbolName
-            )
+                id: args.isEmpty ? normalizedSaved.id : UUID(),
+                name: normalizedSaved.name,
+                program: normalizedSaved.program,
+                arguments: resolvedArgs,
+                workingDirectory: normalizedSaved.workingDirectory,
+                symbolName: normalizedSaved.symbolName
+            ).normalizedForExecution()
         }
 
         // 2. Built-in Windows shorthand table (`cmd`, `calc`, `notepad`, `powershell`, etc.).
@@ -186,14 +197,14 @@ public enum RemoteAppCommandResolver {
             )
         }
 
-        // 3. Direct executable name, full Windows path, or `||alias`.
+        // 3. Direct executable name, full Windows path, `||alias`, or UWP/MSIX AUMID.
         let derivedName = RemoteAppDefinition.derivedDisplayName(fromTitle: "", fallbackProgram: exe)
         return RemoteAppDefinition(
             name: derivedName.isEmpty ? exe : derivedName,
             program: exe,
             arguments: args,
             symbolName: inferredSymbol(for: exe)
-        )
+        ).normalizedForExecution()
     }
 
     private static func inferredSymbol(for program: String) -> String {

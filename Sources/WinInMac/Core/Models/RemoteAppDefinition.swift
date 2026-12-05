@@ -11,10 +11,16 @@ public struct RemoteAppDefinition: Codable, Identifiable, Equatable, Hashable, S
     public var lastLaunchedAt: Date?
 
     public var stableAppKey: String {
-        Self.normalizeAppKey(program: program)
+        if let aumid = Self.extractAUMIDFromShellArgs(arguments) {
+            return Self.normalizeAppKey(program: aumid)
+        }
+        return Self.normalizeAppKey(program: program)
     }
 
     public var shortDisplayHint: String {
+        if let aumid = Self.extractAUMIDFromShellArgs(arguments) {
+            return aumid
+        }
         let trimmedProgram = program.trimmingCharacters(in: .whitespacesAndNewlines)
         let base: String
         if trimmedProgram.hasPrefix("||") {
@@ -26,6 +32,59 @@ public struct RemoteAppDefinition: Codable, Identifiable, Equatable, Hashable, S
         }
         let trimmedArgs = arguments.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmedArgs.isEmpty ? base : "\(base) \(trimmedArgs)"
+    }
+
+    public static func isPackagedAUMID(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("||") else { return false }
+        guard !trimmed.contains("\\"), !trimmed.contains("/"), !trimmed.contains(":"),
+              !trimmed.contains(where: \.isWhitespace) else {
+            return false
+        }
+        let parts = trimmed.split(separator: "!", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else {
+            return false
+        }
+        let familyParts = parts[0].split(separator: "_", omittingEmptySubsequences: false)
+        return familyParts.count >= 2 && !familyParts[0].isEmpty && !familyParts.last!.isEmpty
+    }
+
+    public static func extractAUMIDFromShellArgs(_ arguments: String) -> String? {
+        let trimmed = arguments.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = "shell:appsfolder\\"
+        guard trimmed.lowercased().hasPrefix(prefix) else { return nil }
+        let remainder = String(trimmed.dropFirst(prefix.count))
+        let candidate: String
+        if let spaceIdx = remainder.firstIndex(where: \.isWhitespace) {
+            candidate = String(remainder[..<spaceIdx])
+        } else {
+            candidate = remainder
+        }
+        return isPackagedAUMID(candidate) ? candidate : nil
+    }
+
+    public func normalizedForExecution() -> RemoteAppDefinition {
+        let trimmedProgram = program.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isPackagedAUMID(trimmedProgram) else {
+            return self
+        }
+        let shellArg = "shell:AppsFolder\\\(trimmedProgram)"
+        let trimmedArgs = arguments.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalArgs: String
+        if !trimmedArgs.isEmpty && !trimmedArgs.lowercased().hasPrefix("shell:appsfolder\\") {
+            finalArgs = "\(shellArg) \(trimmedArgs)"
+        } else {
+            finalArgs = shellArg
+        }
+        return RemoteAppDefinition(
+            id: id,
+            name: name,
+            program: #"C:\Windows\explorer.exe"#,
+            arguments: finalArgs,
+            workingDirectory: workingDirectory,
+            symbolName: symbolName,
+            lastLaunchedAt: lastLaunchedAt
+        )
     }
 
     public static func normalizeAppKey(program: String) -> String {
@@ -55,6 +114,18 @@ public struct RemoteAppDefinition: Codable, Identifiable, Equatable, Hashable, S
                 return last
             }
             return trimmedTitle
+        }
+        let aumidSource: String? = isPackagedAUMID(fallbackProgram)
+            ? fallbackProgram.trimmingCharacters(in: .whitespacesAndNewlines)
+            : extractAUMIDFromShellArgs(fallbackProgram)
+        if let aumid = aumidSource, let underscoreIdx = aumid.firstIndex(of: "_") {
+            let pkgPrefix = String(aumid[..<underscoreIdx])
+            if let lastComponent = pkgPrefix.split(separator: ".").last, !lastComponent.isEmpty {
+                return String(lastComponent)
+            }
+            if !pkgPrefix.isEmpty {
+                return pkgPrefix
+            }
         }
         let key = normalizeAppKey(program: fallbackProgram)
         if key.hasPrefix("alias-") {

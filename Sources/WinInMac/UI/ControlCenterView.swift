@@ -14,18 +14,18 @@ public struct ControlCenterView: View {
 
     private enum PasswordPromptTarget: Identifiable {
         case desktop(ConnectionProfile)
-        case remoteApp(ConnectionProfile, RemoteAppDefinition)
+        case remoteApp(ConnectionProfile, RemoteAppDefinition, Bool)
 
         var id: String {
             switch self {
             case .desktop(let p): return "desktop-\(p.id.uuidString)"
-            case .remoteApp(let p, let app): return "rail-\(p.id.uuidString)-\(app.id.uuidString)"
+            case .remoteApp(let p, let app, _): return "rail-\(p.id.uuidString)-\(app.id.uuidString)"
             }
         }
 
         var profile: ConnectionProfile {
             switch self {
-            case .desktop(let p), .remoteApp(let p, _): return p
+            case .desktop(let p), .remoteApp(let p, _, _): return p
             }
         }
     }
@@ -98,13 +98,20 @@ public struct ControlCenterView: View {
             }
         }
         .sheet(item: $remoteAppLauncherProfile) { profile in
-            RemoteAppLauncherSheet(profile: profile) { updatedProfile, app in
-                if updatedProfile != profile {
+            RemoteAppLauncherSheet(
+                profile: profile,
+                onLaunch: { updatedProfile, app, rememberInHistory in
+                    if updatedProfile != profile {
+                        store.update(updatedProfile)
+                        windowManager.syncUpdatedProfile(updatedProfile)
+                    }
+                    startRemoteApp(profile: updatedProfile, app: app, rememberInHistory: rememberInHistory)
+                },
+                onProfileChanged: { updatedProfile in
                     store.update(updatedProfile)
                     windowManager.syncUpdatedProfile(updatedProfile)
                 }
-                startRemoteApp(profile: updatedProfile, app: app)
-            }
+            )
         }
         .sheet(item: $passwordPromptTarget) { target in
             PasswordPromptSheet(profile: target.profile) { enteredPassword, shouldSave in
@@ -121,8 +128,13 @@ public struct ControlCenterView: View {
                 switch target {
                 case .desktop:
                     openSession(profile: activeProfile, password: enteredPassword)
-                case .remoteApp(_, let app):
-                    openRemoteAppSession(profile: activeProfile, password: enteredPassword, app: app)
+                case .remoteApp(_, let app, let rememberInHistory):
+                    openRemoteAppSession(
+                        profile: activeProfile,
+                        password: enteredPassword,
+                        app: app,
+                        rememberInHistory: rememberInHistory
+                    )
                 }
             }
         }
@@ -180,7 +192,7 @@ public struct ControlCenterView: View {
         }
         .onChange(of: dockBridge.pendingPasswordLaunch) { _, request in
             guard let request else { return }
-            passwordPromptTarget = .remoteApp(request.profile, request.app)
+            passwordPromptTarget = .remoteApp(request.profile, request.app, true)
             dockBridge.pendingPasswordLaunch = nil
         }
     }
@@ -387,30 +399,30 @@ public struct ControlCenterView: View {
         passwordPromptTarget = .desktop(profile)
     }
 
-    private func startRemoteApp(profile: ConnectionProfile, app: RemoteAppDefinition) {
+    private func startRemoteApp(profile: ConnectionProfile, app: RemoteAppDefinition, rememberInHistory: Bool) {
         if windowManager.activeRailCoordinators[profile.id] != nil {
-            windowManager.openRemoteApp(profile: profile, password: "", app: app) { updated in
+            windowManager.openRemoteApp(profile: profile, password: "", app: app, rememberInHistory: rememberInHistory) { updated in
                 store.update(updated)
             }
             return
         }
 
         if let activePass = windowManager.activeSessionPassword(for: profile.id), !activePass.isEmpty {
-            openRemoteAppSession(profile: profile, password: activePass, app: app)
+            openRemoteAppSession(profile: profile, password: activePass, app: app, rememberInHistory: rememberInHistory)
             return
         }
 
         if profile.savePassword {
             do {
                 if let saved = try KeychainStore.shared.loadPassword(for: profile.id), !saved.isEmpty {
-                    openRemoteAppSession(profile: profile, password: saved, app: app)
+                    openRemoteAppSession(profile: profile, password: saved, app: app, rememberInHistory: rememberInHistory)
                     return
                 }
             } catch {
                 alertMessage = error.localizedDescription
             }
         }
-        passwordPromptTarget = .remoteApp(profile, app)
+        passwordPromptTarget = .remoteApp(profile, app, rememberInHistory)
     }
 
     private func openSession(profile: ConnectionProfile, password: String) {
@@ -419,8 +431,18 @@ public struct ControlCenterView: View {
         }
     }
 
-    private func openRemoteAppSession(profile: ConnectionProfile, password: String, app: RemoteAppDefinition) {
-        windowManager.openRemoteApp(profile: profile, password: password, app: app) { updated in
+    private func openRemoteAppSession(
+        profile: ConnectionProfile,
+        password: String,
+        app: RemoteAppDefinition,
+        rememberInHistory: Bool
+    ) {
+        windowManager.openRemoteApp(
+            profile: profile,
+            password: password,
+            app: app,
+            rememberInHistory: rememberInHistory
+        ) { updated in
             store.update(updated)
         }
     }
