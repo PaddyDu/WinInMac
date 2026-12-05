@@ -1,0 +1,110 @@
+name: WinInMac
+options:
+  bundleIdPrefix: io.github.wininmac
+  deploymentTarget:
+    macOS: "14.0"
+  xcodeVersion: "16.0"
+
+settings:
+  base:
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: YES
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_IDENTITY: "-"
+    CODE_SIGN_STYLE: Manual
+    DEVELOPMENT_TEAM: ""
+    ENABLE_HARDENED_RUNTIME: NO
+
+targets:
+  WinInMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/WinInMac
+        excludes:
+          - "**/*.md"
+      - path: Sources/RDPBridge
+        excludes:
+          - "**/*.md"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.wininmac.app
+        PRODUCT_NAME: WinInMac
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: WinInMac
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
+        INFOPLIST_KEY_NSHighResolutionCapable: YES
+        INFOPLIST_KEY_NSPrincipalClass: NSApplication
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/Sources/RDPBridge/include"
+          - "/opt/homebrew/opt/freerdp/include/freerdp3"
+          - "/opt/homebrew/opt/freerdp/include/winpr3"
+        SWIFT_INCLUDE_PATHS:
+          - "$(SRCROOT)/Sources/RDPBridge/include"
+        LIBRARY_SEARCH_PATHS:
+          - "/opt/homebrew/opt/freerdp/lib"
+        OTHER_LDFLAGS:
+          - "-lfreerdp-client3"
+          - "-lfreerdp3"
+          - "-lwinpr3"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "@executable_path/../Frameworks"
+          - "/opt/homebrew/opt/freerdp/lib"
+    dependencies:
+      - target: WinInMacAppProxy
+      - sdk: AppKit.framework
+      - sdk: Carbon.framework
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: Network.framework
+      - sdk: Security.framework
+      - sdk: SwiftUI.framework
+    postBuildScripts:
+      - name: Embed WinInMacAppProxy Helper
+        basedOnDependencyAnalysis: false
+        script: |
+          mkdir -p "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
+          cp -f "$BUILT_PRODUCTS_DIR/WinInMacAppProxy" "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/WinInMacAppProxy"
+          chmod +x "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/WinInMacAppProxy"
+    scheme:
+      testTargets:
+        - WinInMacTests
+
+  WinInMacAppProxy:
+    type: tool
+    platform: macOS
+    sources:
+      - path: Sources/WinInMacAppProxy
+    dependencies:
+      - sdk: AppKit.framework
+      - sdk: Foundation.framework
+    settings:
+      base:
+        PRODUCT_NAME: WinInMacAppProxy
+        GENERATE_INFOPLIST_FILE: NO
+
+  WinInMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/WinInMacTests
+    dependencies:
+      - target: WinInMac
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.wininmac.tests
+        GENERATE_INFOPLIST_FILE: YES
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/Sources/RDPBridge/include"
+          - "/opt/homebrew/opt/freerdp/include/freerdp3"
+          - "/opt/homebrew/opt/freerdp/include/winpr3"
+        SWIFT_INCLUDE_PATHS:
+          - "$(SRCROOT)/Sources/RDPBridge/include"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "@executable_path/../Frameworks"
+          - "@loader_path/../Frameworks"
+          - "/opt/homebrew/opt/freerdp/lib"

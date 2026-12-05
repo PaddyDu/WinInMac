@@ -1,0 +1,163 @@
+import XCTest
+@testable import WinInMac
+
+final class ReconnectStateMachineTests: XCTestCase {
+    func testUserDisconnectDoesNotAutoReconnect() {
+        let sm = ReconnectStateMachine()
+        sm.startConnect()
+        sm.didConnect(sessionId: 42, wasReconnectAttempt: false, usedReconnectCookie: false)
+
+        let action = sm.didDisconnect(
+            userInitiated: true,
+            isRemoteLogoff: false,
+            isAuthFailure: false,
+            isCertRejected: false,
+            errorMessage: nil
+        )
+        XCTAssertEqual(action, .cancelPendingWork)
+        XCTAssertEqual(sm.state, .disconnected)
+    }
+
+    func testRemoteLogoffEntersCannotRecoverHonestly() {
+        let sm = ReconnectStateMachine()
+        sm.startConnect()
+        sm.didConnect(sessionId: 42, wasReconnectAttempt: false, usedReconnectCookie: false)
+
+        let action = sm.didDisconnect(
+            userInitiated: false,
+            isRemoteLogoff: true,
+            isAuthFailure: false,
+            isCertRejected: false,
+            errorMessage: nil
+        )
+        XCTAssertEqual(action, .cancelPendingWork)
+        if case .cannotRecover = sm.state {
+            // Expected
+        } else {
+            XCTFail("Expected cannotRecover, got \(sm.state)")
+        }
+    }
+
+    func testBoundedBackoffCapsAtMaxAttempts() {
+        let sm = ReconnectStateMachine()
+        sm.startConnect()
+        sm.didConnect(sessionId: 42, wasReconnectAttempt: false, usedReconnectCookie: false)
+
+        for expectedAttempt in 1...ReconnectStateMachine.maxAttempts {
+            let action = sm.didDisconnect(
+                userInitiated: false,
+                isRemoteLogoff: false,
+                isAuthFailure: false,
+                isCertRejected: false,
+                errorMessage: "timeout"
+            )
+            XCTAssertEqual(
+                action,
+                .scheduleRetry(
+                    delaySeconds: ReconnectStateMachine.backoffScheduleSeconds[expectedAttempt - 1],
+                    attempt: expectedAttempt
+                )
+            )
+        }
+
+        let finalAction = sm.didDisconnect(
+            userInitiated: false,
+            isRemoteLogoff: false,
+            isAuthFailure: false,
+            isCertRejected: false,
+            errorMessage: "timeout"
+        )
+        XCTAssertEqual(finalAction, .cancelPendingWork)
+        if case .cannotRecover = sm.state {
+            // Expected
+        } else {
+            XCTFail("Expected cannotRecover after max attempts")
+        }
+    }
+
+    func testRestoredSameSessionVsNewSessionWarning() {
+        let sm = ReconnectStateMachine()
+        sm.startConnect()
+        sm.didConnect(sessionId: 7, wasReconnectAttempt: false, usedReconnectCookie: false)
+
+        sm.didConnect(sessionId: 7, wasReconnectAttempt: true, usedReconnectCookie: true)
+        XCTAssertEqual(sm.state, .connected(displayMode: .native, notice: .restoredOriginalSession))
+
+        sm.didConnect(sessionId: 9, wasReconnectAttempt: true, usedReconnectCookie: true)
+        XCTAssertEqual(sm.state, .connected(displayMode: .native, notice: .connectedNewSessionWarning))
+    }
+
+    func testSleepWakeTriggersImmediateReconnect() {
+        let sm = ReconnectStateMachine()
+        sm.startConnect()
+        sm.didConnect(sessionId: 5, wasReconnectAttempt: false, usedReconnectCookie: false)
+
+        _ = sm.systemWillSleep()
+        let action = sm.systemDidWake()
+        XCTAssertEqual(action, .connectImmediately)
+        XCTAssertTrue(sm.state.isReconnecting)
+    }
+
+    func testFreshConnectAfterCannotRecoverResetsSessionState() {
+        let sm = ReconnectStateMachine()
+        sm.startConnect()
+        sm.didConnect(sessionId: 12, wasReconnectAttempt: false, usedReconnectCookie: false)
+        _ = sm.didDisconnect(
+            userInitiated: false,
+            isRemoteLogoff: true,
+            isAuthFailure: false,
+            isCertRejected: false,
+            errorMessage: nil
+        )
+        if case .cannotRecover = sm.state {
+            // Expected
+        } else {
+            XCTFail("Expected cannotRecover state")
+        }
+
+        sm.startConnect()
+        XCTAssertEqual(sm.state, .connecting)
+
+        sm.didConnect(sessionId: 99, wasReconnectAttempt: false, usedReconnectCookie: false)
+        XCTAssertEqual(sm.state, .connected(displayMode: .native, notice: nil))
+    }
+
+    func testUpdateDisplayModeClearsScaleFallbackButPreservesNewSessionWarning() {
+        let sm = ReconnectStateMachine()
+        sm.startConnect()
+        sm.didConnect(sessionId: 10, wasReconnectAttempt: false, usedReconnectCookie: false)
+
+        sm.updateDisplayMode(.scaledFallback)
+        XCTAssertEqual(sm.state, .connected(displayMode: .scaledFallback, notice: .remoteDisplayScaleFallback))
+
+        sm.updateDisplayMode(.native)
+        XCTAssertEqual(sm.state, .connected(displayMode: .native, notice: nil))
+
+        sm.didConnect(sessionId: 20, wasReconnectAttempt: true, usedReconnectCookie: false)
+        XCTAssertEqual(sm.state, .connected(displayMode: .native, notice: .connectedNewSessionWarning))
+        sm.updateDisplayMode(.native)
+        XCTAssertEqual(sm.state, .connected(displayMode: .native, notice: .connectedNewSessionWarning))
+    }
+
+    func testEmptyFallbackErrorDoesNotProduceEmptyParenthesesAtMaxAttempts() {
+        let sm = ReconnectStateMachine()
+        sm.startConnect()
+        sm.didConnect(sessionId: 1, wasReconnectAttempt: false, usedReconnectCookie: false)
+
+        for _ in 0...ReconnectStateMachine.maxAttempts {
+            _ = sm.didDisconnect(
+                userInitiated: false,
+                isRemoteLogoff: false,
+                isAuthFailure: false,
+                isCertRejected: false,
+                errorMessage: "   "
+            )
+        }
+
+        if case .cannotRecover(let reason) = sm.state {
+            XCTAssertFalse(reason.contains("（）"))
+        } else {
+            XCTFail("Expected cannotRecover state")
+        }
+    }
+}

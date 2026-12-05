@@ -1,0 +1,2320 @@
+import AppKit
+import Combine
+import Foundation
+import Network
+import RDPBridge
+
+public struct CertificateChallenge: Identifiable, Equatable, Sendable {
+    public let id = UUID()
+    public let host: String
+    public let port: Int
+    public let commonName: String
+    public let subject: String
+    public let issuer: String
+    public let fingerprint: String
+    public let isMismatch: Bool
+    public let previousFingerprint: String?
+    public let previousTrustedAt: Date?
+}
+
+private final class CertDecisionGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var semaphore: DispatchSemaphore?
+    private var result: UInt32 = 0
+    private var isCancelled: Bool = false
+
+    func resetForNewSession() {
+        lock.lock()
+        isCancelled = false
+        result = 0
+        lock.unlock()
+    }
+
+    func waitForDecision(onPrompt: @escaping @MainActor @Sendable () -> Void) -> UInt32 {
+        lock.lock()
+        if isCancelled {
+            lock.unlock()
+            return 0
+        }
+        let sem = DispatchSemaphore(value: 0)
+        semaphore = sem
+        result = 0
+        lock.unlock()
+
+        Task { @MainActor in
+            onPrompt()
+        }
+        sem.wait()
+
+        lock.lock()
+        let finalResult = isCancelled ? 0 : result
+        semaphore = nil
+        lock.unlock()
+        return finalResult
+    }
+
+    func resolve(accepted: Bool) {
+        lock.lock()
+        result = accepted ? 1 : 0
+        let sem = semaphore
+        lock.unlock()
+        sem?.signal()
+    }
+
+    func cancelAll() {
+        lock.lock()
+        isCancelled = true
+        result = 0
+        let sem = semaphore
+        lock.unlock()
+        sem?.signal()
+    }
+}
+
+private final class CallbackProxy: @unchecked Sendable {
+    weak var controller: RDPSessionController?
+    let generation: UInt64
+
+    init(controller: RDPSessionController, generation: UInt64) {
+        self.controller = controller
+        self.generation = generation
+    }
+}
+
+private final class SessionDestroyBox: @unchecked Sendable {
+    let session: OpaquePointer
+    let proxy: CallbackProxy?
+
+    init(session: OpaquePointer, proxy: CallbackProxy?) {
+        self.session = session
+        self.proxy = proxy
+    }
+}
+
+private final class InputDispatcher: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "io.github.wininmac.input", qos: .userInteractive)
+    private let lock = NSLock()
+    private var session: OpaquePointer?
+    private var pendingMove: (x: UInt16, y: UInt16)?
+    private var moveDrainScheduled = false
+    private var lastSentMove: (x: UInt16, y: UInt16)?
+
+    func attach(session: OpaquePointer?) {
+        lock.lock()
+        self.session = session
+        self.pendingMove = nil
+        self.moveDrainScheduled = false
+        self.lastSentMove = nil
+        lock.unlock()
+    }
+
+    func detachAndDrain() {
+        lock.lock()
+        self.session = nil
+        self.pendingMove = nil
+        self.moveDrainScheduled = false
+        self.lastSentMove = nil
+        lock.unlock()
+        queue.sync {}
+    }
+
+    func enqueueMouseMove(x: UInt16, y: UInt16) {
+        lock.lock()
+        guard session != nil else {
+            lock.unlock()
+            return
+        }
+        pendingMove = (x, y)
+        guard !moveDrainScheduled else {
+            lock.unlock()
+            return
+        }
+        moveDrainScheduled = true
+        lock.unlock()
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let activeSession = self.session
+            let target = self.pendingMove
+            self.pendingMove = nil
+            self.moveDrainScheduled = false
+            let shouldSend: Bool
+            if let target, self.lastSentMove.map({ $0 != target }) ?? true {
+                self.lastSentMove = target
+                shouldSend = true
+            } else {
+                shouldSend = false
+            }
+            self.lock.unlock()
+
+            if shouldSend, let activeSession, let target {
+                _ = wim_rdp_send_mouse(activeSession, 0x0800, target.x, target.y)
+            }
+        }
+    }
+
+    func enqueueMouse(flags: UInt16, x: UInt16, y: UInt16) {
+        lock.lock()
+        guard session != nil else {
+            lock.unlock()
+            return
+        }
+        pendingMove = nil
+        lastSentMove = (x, y)
+        lock.unlock()
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let activeSession = self.session
+            self.lock.unlock()
+            if let activeSession {
+                _ = wim_rdp_send_mouse(activeSession, flags, x, y)
+            }
+        }
+    }
+
+    func enqueueExtendedMouse(flags: UInt16, x: UInt16, y: UInt16) {
+        lock.lock()
+        guard session != nil else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let activeSession = self.session
+            self.lock.unlock()
+            if let activeSession {
+                _ = wim_rdp_send_extended_mouse(activeSession, flags, x, y)
+            }
+        }
+    }
+
+    func enqueueWheel(flags: UInt16, x: UInt16, y: UInt16) {
+        lock.lock()
+        guard session != nil else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let activeSession = self.session
+            self.lock.unlock()
+            if let activeSession {
+                _ = wim_rdp_send_wheel(activeSession, flags, x, y)
+            }
+        }
+    }
+
+    func enqueueScancodes(_ events: [RDPKeyEvent]) {
+        guard !events.isEmpty else { return }
+        lock.lock()
+        guard session != nil else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let activeSession = self.session
+            self.lock.unlock()
+            guard let activeSession else { return }
+            for event in events {
+                _ = wim_rdp_send_scancode(activeSession, event.scancode.code, event.scancode.extended, event.isDown)
+            }
+        }
+    }
+
+    func enqueueFocusIn(toggleFlags: UInt16) {
+        lock.lock()
+        guard session != nil else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let activeSession = self.session
+            self.lock.unlock()
+            if let activeSession {
+                _ = wim_rdp_send_focus_in(activeSession, toggleFlags)
+            }
+        }
+    }
+}
+
+private final class FrameTargetBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var desktopView: MetalDesktopView?
+    private var railFrameDirtyHandler: (@MainActor @Sendable () -> Void)?
+
+    func setDesktopView(_ view: MetalDesktopView?) {
+        lock.lock()
+        self.desktopView = view
+        lock.unlock()
+    }
+
+    func setRailFrameDirtyHandler(_ handler: (@MainActor @Sendable () -> Void)?) {
+        lock.lock()
+        self.railFrameDirtyHandler = handler
+        lock.unlock()
+    }
+
+    func markDirty() {
+        lock.lock()
+        let v = desktopView
+        let railHandler = railFrameDirtyHandler
+        lock.unlock()
+        v?.markFrameDirty()
+        if let railHandler {
+            DispatchQueue.main.async {
+                railHandler()
+            }
+        }
+    }
+
+    func clearSession() {
+        lock.lock()
+        let v = desktopView
+        lock.unlock()
+        v?.attachSession(nil)
+    }
+}
+
+@MainActor
+public final class RDPSessionController: ObservableObject {
+    @Published public private(set) var profile: ConnectionProfile
+    @Published public private(set) var sessionState: SessionState = .disconnected
+    @Published public private(set) var remoteSize: CGSize = .zero
+    @Published public private(set) var displayControlSupported: Bool = false
+    @Published public private(set) var clipboardTransferStatus: String?
+    @Published public private(set) var lastFailureWasAuth: Bool = false
+    @Published public var showingPasswordReentry: Bool = false
+    @Published public var pendingCertificateChallenge: CertificateChallenge?
+
+    @Published public private(set) var railReady: Bool = false
+    @Published public private(set) var railExecError: RailExecError?
+    @Published public private(set) var railWindows: [UInt32: RailWindowModel] = [:]
+
+    public let launchMode: SessionLaunchMode
+
+    public weak var desktopView: MetalDesktopView? {
+        didSet {
+            frameTargetBox.setDesktopView(desktopView)
+            desktopView?.attachSession(rdpSession)
+        }
+    }
+
+    public weak var railShortcutTranslator: ShortcutTranslator?
+    public var onRailFrameDirty: (@MainActor @Sendable () -> Void)? {
+        didSet {
+            frameTargetBox.setRailFrameDirtyHandler(onRailFrameDirty)
+        }
+    }
+    public var onRailWindowsUpdated: (([UInt32: RailWindowModel]) -> Void)?
+    public var onRailZOrderChanged: ((UInt32, [UInt32]) -> Void)?
+    public var onRailWindowIconUpdated: ((UInt32, CGImage, Bool) -> Void)?
+    public var onRailAppIdReceived: ((UInt32, String) -> Void)?
+    public var onRailShortcutMappingChanged: ((Bool) -> Void)?
+    public var onRailCursorUpdated: ((RemoteCursorState) -> Void)?
+
+    public var activeRDPSessionPointer: OpaquePointer? {
+        rdpSession
+    }
+
+    public var inMemoryPasswordForModeSwitch: String? {
+        activePassword.isEmpty ? nil : activePassword
+    }
+
+    private let stateMachine = ReconnectStateMachine()
+    private let trustStore: CertificateTrustStore
+    private let railIconCache = RailIconCache()
+    private let onProfileUpdated: (ConnectionProfile) -> Void
+    private var lastThumbnailCaptureAt: Date = .distantPast
+
+    private var rdpSession: OpaquePointer?
+    private var activeCallbackProxy: CallbackProxy?
+    private var sessionGeneration: UInt64 = 0
+    private var activePassword: String = ""
+    private var userInitiatedDisconnect: Bool = false
+
+    private var hasReconnectCookie: Bool = false
+    private var reconnectLogonId: UInt32 = 0
+    private var reconnectRandomBits = [UInt8](repeating: 0, count: 16)
+    private var currentSessionId: UInt32?
+    private var isReconnectAttempt: Bool = false
+    private var usedReconnectCookieInCurrentAttempt: Bool = false
+
+    private var desiredLogicalSize: CGSize = CGSize(width: 1440, height: 900)
+    private var desiredBackingScale: CGFloat = 2.0
+    private var resizeDebounceWorkItem: DispatchWorkItem?
+    private var resizeWatchdogWorkItem: DispatchWorkItem?
+    private var lastLayoutSentAt: Date = .distantPast
+    private var awaitingResizeTarget: (width: Int, height: Int)?
+
+    private var reconnectTimer: Timer?
+    private var wakeConnectWorkItem: DispatchWorkItem?
+    private var noticeDismissWorkItem: DispatchWorkItem?
+    private var pathMonitor: NWPathMonitor?
+    private var lastNetworkStatus: NWPath.Status?
+    private var sleepObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+
+    private struct PendingFileRequest {
+        let continuation: CheckedContinuation<Data?, Never>
+        let timeoutWorkItem: DispatchWorkItem
+    }
+
+    // Clipboard sync state
+    private var clipboardPollTimer: Timer?
+    private var clipboardReadyReceived: Bool = false
+    private var lastPasteboardChangeCount: Int = NSPasteboard.general.changeCount
+    private var lastInjectedFromWindowsText: String?
+    private var lastInjectedFromWindowsFilePaths: [String]?
+    private var lastInjectedFromWindowsImageDigest: Data?
+    private var lastStagingDirectoryURL: URL?
+    private var activeClipboardEnumerationTask: Task<Void, Never>?
+    private var activeClipboardImageTask: Task<Void, Never>?
+    private var activeFileTransferTask: Task<Void, Never>?
+    private var clipboardStatusDismissTask: Task<Void, Never>?
+    private var pendingFileStreams: [UInt32: PendingFileRequest] = [:]
+    private var nextFileStreamId: UInt32 = 1
+    private var nextClipLockId: UInt32 = 1
+
+    // Certificate prompt & worker-thread framebuffer/input synchronization
+    private var awaitingCertResolution: Bool = false
+    private nonisolated let certGate = CertDecisionGate()
+    private nonisolated let frameTargetBox = FrameTargetBox()
+    private nonisolated let inputDispatcher = InputDispatcher()
+
+    public init(
+        profile: ConnectionProfile,
+        launchMode: SessionLaunchMode = .desktop,
+        trustStore: CertificateTrustStore = .shared,
+        onProfileUpdated: @escaping (ConnectionProfile) -> Void
+    ) {
+        self.profile = profile
+        self.launchMode = launchMode
+        self.trustStore = trustStore
+        self.onProfileUpdated = onProfileUpdated
+        setupSystemObservers()
+    }
+
+    deinit {
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+        pathMonitor?.cancel()
+        reconnectTimer?.invalidate()
+        wakeConnectWorkItem?.cancel()
+        noticeDismissWorkItem?.cancel()
+        clipboardPollTimer?.invalidate()
+        activeClipboardEnumerationTask?.cancel()
+        activeClipboardImageTask?.cancel()
+        activeFileTransferTask?.cancel()
+        clipboardStatusDismissTask?.cancel()
+        let pending = pendingFileStreams
+        pendingFileStreams.removeAll()
+        for (_, req) in pending {
+            req.timeoutWorkItem.cancel()
+            req.continuation.resume(returning: nil)
+        }
+        certGate.cancelAll()
+        frameTargetBox.clearSession()
+        inputDispatcher.detachAndDrain()
+        if let session = rdpSession {
+            let box = SessionDestroyBox(session: session, proxy: activeCallbackProxy)
+            rdpSession = nil
+            activeCallbackProxy = nil
+            DispatchQueue.global(qos: .userInitiated).async {
+                withExtendedLifetime(box.proxy) {
+                    wim_rdp_session_destroy(box.session)
+                }
+            }
+        }
+    }
+
+    // MARK: - Connection Lifecycle
+
+    public func prepareForDeferredConnect() {
+        userInitiatedDisconnect = false
+        lastFailureWasAuth = false
+        showingPasswordReentry = false
+        stateMachine.startConnect()
+        syncStateFromMachine()
+    }
+
+    public func connect(password: String, initialLogicalSize: CGSize, backingScale: CGFloat) {
+        self.activePassword = password
+        self.desiredLogicalSize = initialLogicalSize
+        self.desiredBackingScale = backingScale
+        self.userInitiatedDisconnect = false
+        self.lastFailureWasAuth = false
+        self.showingPasswordReentry = false
+        self.isReconnectAttempt = false
+        self.usedReconnectCookieInCurrentAttempt = false
+        self.hasReconnectCookie = false
+        self.reconnectLogonId = 0
+        self.reconnectRandomBits = [UInt8](repeating: 0, count: 16)
+        self.currentSessionId = nil
+
+        stateMachine.startConnect()
+        syncStateFromMachine()
+        beginRDPSession(usingReconnectCookie: false)
+    }
+
+    public func startFreshConnection() {
+        if profile.savePassword && !lastFailureWasAuth,
+           let saved = try? KeychainStore.shared.loadPassword(for: profile.id),
+           !saved.isEmpty {
+            activePassword = saved
+        }
+        guard !activePassword.isEmpty else {
+            showingPasswordReentry = true
+            return
+        }
+        reconnectTimer?.invalidate()
+        reconnectTimer = nil
+        wakeConnectWorkItem?.cancel()
+        wakeConnectWorkItem = nil
+        userInitiatedDisconnect = false
+        lastFailureWasAuth = false
+        showingPasswordReentry = false
+        isReconnectAttempt = false
+        usedReconnectCookieInCurrentAttempt = false
+        hasReconnectCookie = false
+        reconnectLogonId = 0
+        reconnectRandomBits = [UInt8](repeating: 0, count: 16)
+        currentSessionId = nil
+
+        stateMachine.startConnect()
+        syncStateFromMachine()
+        beginRDPSession(usingReconnectCookie: false)
+    }
+
+    public func reconnectNow() {
+        if profile.savePassword && !lastFailureWasAuth,
+           let saved = try? KeychainStore.shared.loadPassword(for: profile.id),
+           !saved.isEmpty {
+            activePassword = saved
+        }
+        guard !activePassword.isEmpty else {
+            showingPasswordReentry = true
+            return
+        }
+        if !stateMachine.hasEverConnected {
+            startFreshConnection()
+            return
+        }
+        switch sessionState {
+        case .cannotRecover, .failed:
+            startFreshConnection()
+            return
+        default:
+            break
+        }
+        reconnectTimer?.invalidate()
+        reconnectTimer = nil
+        userInitiatedDisconnect = false
+        isReconnectAttempt = true
+        let action = stateMachine.retryNow()
+        syncStateFromMachine()
+        if action == .connectImmediately {
+            beginRDPSession(usingReconnectCookie: hasReconnectCookie)
+        }
+    }
+
+    public func cancelReconnect() {
+        reconnectTimer?.invalidate()
+        reconnectTimer = nil
+        wakeConnectWorkItem?.cancel()
+        wakeConnectWorkItem = nil
+        userInitiatedDisconnect = true
+        _ = stateMachine.cancelReconnect()
+        syncStateFromMachine()
+        teardownRDPSession()
+    }
+
+    public func disconnectUserInitiated(onTeardownComplete: (@MainActor @Sendable () -> Void)? = nil) {
+        captureThumbnailIfConnected(force: true)
+        userInitiatedDisconnect = true
+        reconnectTimer?.invalidate()
+        reconnectTimer = nil
+        wakeConnectWorkItem?.cancel()
+        wakeConnectWorkItem = nil
+        releaseAllStuckKeys()
+        _ = stateMachine.didDisconnect(
+            userInitiated: true,
+            isRemoteLogoff: false,
+            isAuthFailure: false,
+            isCertRejected: false,
+            errorMessage: nil
+        )
+        syncStateFromMachine()
+        teardownRDPSession(onComplete: onTeardownComplete)
+    }
+
+    public func captureThumbnailIfConnected(force: Bool = false) {
+        guard !launchMode.isRemoteApp else { return }
+        guard sessionState.isConnected, let session = rdpSession else { return }
+        if !force && Date().timeIntervalSince(lastThumbnailCaptureAt) < 10.0 {
+            return
+        }
+        var snapshot: (data: Data, width: Int, height: Int, stride: Int)?
+        withUnsafeMutablePointer(to: &snapshot) { boxPtr in
+            _ = wim_rdp_with_framebuffer(session, { rawCtx, pixels, w, h, stride in
+                guard let rawCtx, let pixels, w > 0, h > 0, stride >= w * 4 else { return }
+                let totalBytes = Int(h) * Int(stride)
+                let data = Data(bytes: pixels, count: totalBytes)
+                let ptr = rawCtx.assumingMemoryBound(to: (data: Data, width: Int, height: Int, stride: Int)?.self)
+                ptr.pointee = (data: data, width: Int(w), height: Int(h), stride: Int(stride))
+            }, boxPtr)
+        }
+        guard let captured = snapshot else { return }
+        lastThumbnailCaptureAt = Date()
+        let profileID = profile.id
+        DispatchQueue.global(qos: .utility).async {
+            let saved = ThumbnailStore.shared.saveThumbnail(
+                fromBGRXData: captured.data,
+                width: captured.width,
+                height: captured.height,
+                stride: captured.stride,
+                for: profileID
+            )
+            if saved {
+                Task { @MainActor in
+                    SessionWindowManager.shared.notifyThumbnailUpdated()
+                }
+            }
+        }
+    }
+
+    public func updatePasswordAndReconnect(_ newPassword: String, saveToKeychain: Bool) {
+        showingPasswordReentry = false
+        lastFailureWasAuth = false
+        activePassword = newPassword
+        if saveToKeychain {
+            do {
+                try KeychainStore.shared.savePassword(newPassword, for: profile.id)
+                var updated = profile
+                updated.savePassword = true
+                profile = updated
+                onProfileUpdated(updated)
+            } catch {
+                AppLogger.security.error("Failed to save re-entered password to keychain: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        startFreshConnection()
+    }
+
+    public func updateProfileSettings(_ updated: ConnectionProfile, updatedPassword: String? = nil) {
+        if let updatedPassword, !updatedPassword.isEmpty {
+            activePassword = updatedPassword
+            lastFailureWasAuth = false
+        }
+        let retinaChanged = updated.retinaEnabled != profile.retinaEnabled
+        let clipboardBecameEnabled = !profile.clipboardEnabled && updated.clipboardEnabled
+        self.profile = updated
+        desktopView?.shortcutMappingEnabled = updated.shortcutMappingEnabled
+        onRailShortcutMappingChanged?(updated.shortcutMappingEnabled)
+        if let session = rdpSession {
+            wim_rdp_set_clipboard_enabled(session, updated.clipboardEnabled)
+        }
+        if updated.clipboardEnabled {
+            startClipboardPollingIfNeeded()
+            if clipboardBecameEnabled && sessionState.isConnected {
+                syncClipboardFromMacIfNeeded(force: true)
+            }
+        } else {
+            stopClipboardPolling()
+        }
+        if retinaChanged && sessionState.isConnected {
+            requestResize(logicalSize: desiredLogicalSize, backingScale: desiredBackingScale)
+        }
+        onProfileUpdated(updated)
+    }
+
+    public func toggleShortcutMapping() {
+        var updated = profile
+        updated.shortcutMappingEnabled.toggle()
+        updateProfileSettings(updated)
+    }
+
+    public func toggleClipboard() {
+        var updated = profile
+        updated.clipboardEnabled.toggle()
+        updateProfileSettings(updated)
+    }
+
+    public func updateSavedWindowFrame(_ rect: WindowFrameRect) {
+        guard profile.savedWindowFrame != rect else { return }
+        var updated = profile
+        updated.savedWindowFrame = rect
+        self.profile = updated
+        onProfileUpdated(updated)
+    }
+
+    public func dismissNotice() {
+        noticeDismissWorkItem?.cancel()
+        noticeDismissWorkItem = nil
+        stateMachine.clearNotice()
+        syncStateFromMachine()
+    }
+
+    // MARK: - Certificate Challenge Resolution
+
+    public func resolveCertificateChallenge(trustAndSave: Bool) {
+        guard let challenge = pendingCertificateChallenge else { return }
+        awaitingCertResolution = false
+        if trustAndSave {
+            trustStore.trust(
+                host: challenge.host,
+                port: challenge.port,
+                commonName: challenge.commonName,
+                subject: challenge.subject,
+                issuer: challenge.issuer,
+                fingerprint: challenge.fingerprint
+            )
+        }
+        pendingCertificateChallenge = nil
+        certGate.resolve(accepted: trustAndSave)
+    }
+
+    public func cancelPendingCertificateChallengeIfNeeded() {
+        if pendingCertificateChallenge != nil {
+            resolveCertificateChallenge(trustAndSave: false)
+        } else if awaitingCertResolution {
+            awaitingCertResolution = false
+            certGate.resolve(accepted: false)
+        }
+    }
+
+    // MARK: - Dynamic Resolution & Display
+
+    public func requestResize(logicalSize: CGSize, backingScale: CGFloat) {
+        guard logicalSize.width >= 200, logicalSize.height >= 200 else { return }
+        desiredLogicalSize = logicalSize
+        desiredBackingScale = backingScale
+
+        guard sessionState.isConnected else { return }
+
+        resizeDebounceWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.sendCurrentMonitorLayout()
+        }
+        resizeDebounceWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: item)
+    }
+
+    public func fitToWindowNow() {
+        sendCurrentMonitorLayout(force: true)
+    }
+
+    private func sendCurrentMonitorLayout(force: Bool = false) {
+        guard let session = rdpSession, sessionState.isConnected else { return }
+        let normalized = CoordinateMapper.normalizeRemoteDimensions(
+            logicalSize: desiredLogicalSize,
+            backingScaleFactor: desiredBackingScale,
+            retinaEnabled: profile.retinaEnabled
+        )
+
+        if !force,
+           Int(remoteSize.width) == normalized.width,
+           Int(remoteSize.height) == normalized.height {
+            stateMachine.updateDisplayMode(.native)
+            syncStateFromMachine()
+            return
+        }
+
+        guard displayControlSupported else {
+            stateMachine.updateDisplayMode(.scaledFallback)
+            syncStateFromMachine()
+            return
+        }
+
+        let elapsed = Date().timeIntervalSince(lastLayoutSentAt)
+        if !force && elapsed < 0.5 {
+            resizeDebounceWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                self?.sendCurrentMonitorLayout()
+            }
+            resizeDebounceWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + (0.5 - elapsed), execute: item)
+            return
+        }
+
+        lastLayoutSentAt = Date()
+        awaitingResizeTarget = (normalized.width, normalized.height)
+
+        let sent = wim_rdp_send_monitor_layout(
+            session,
+            UInt32(normalized.width),
+            UInt32(normalized.height),
+            UInt32(normalized.desktopScaleFactor)
+        )
+        AppLogger.rdp.info("SendMonitorLayout \(normalized.width, privacy: .public)x\(normalized.height, privacy: .public) scale=\(normalized.desktopScaleFactor, privacy: .public) current=\(Int(self.remoteSize.width), privacy: .public)x\(Int(self.remoteSize.height), privacy: .public) sent=\(sent, privacy: .public)")
+
+        if !sent {
+            awaitingResizeTarget = nil
+            stateMachine.updateDisplayMode(.scaledFallback)
+            syncStateFromMachine()
+            return
+        }
+
+        resizeWatchdogWorkItem?.cancel()
+        let watchdog = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            if let target = self.awaitingResizeTarget,
+               Int(self.remoteSize.width) != target.width || Int(self.remoteSize.height) != target.height {
+                self.awaitingResizeTarget = nil
+                self.stateMachine.updateDisplayMode(.scaledFallback)
+                self.syncStateFromMachine()
+            }
+        }
+        resizeWatchdogWorkItem = watchdog
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: watchdog)
+    }
+
+    // MARK: - Input & Clipboard
+
+    public func sendScancodeEvents(_ events: [RDPKeyEvent]) {
+        guard rdpSession != nil, sessionState.isConnected else { return }
+        inputDispatcher.enqueueScancodes(events)
+    }
+
+    public func sendMouse(flags: UInt16, x: UInt16, y: UInt16) {
+        guard rdpSession != nil, sessionState.isConnected else { return }
+        if flags == 0x0800 {
+            inputDispatcher.enqueueMouseMove(x: x, y: y)
+        } else {
+            inputDispatcher.enqueueMouse(flags: flags, x: x, y: y)
+        }
+    }
+
+    public func sendExtendedMouse(flags: UInt16, x: UInt16, y: UInt16) {
+        guard rdpSession != nil, sessionState.isConnected else { return }
+        inputDispatcher.enqueueExtendedMouse(flags: flags, x: x, y: y)
+    }
+
+    public func sendWheel(flags: UInt16, x: UInt16 = 0, y: UInt16 = 0) {
+        guard rdpSession != nil, sessionState.isConnected else { return }
+        inputDispatcher.enqueueWheel(flags: flags, x: x, y: y)
+    }
+
+    public func syncKeyboardLockState() {
+        guard rdpSession != nil, sessionState.isConnected else { return }
+        let capsLockOn = NSEvent.modifierFlags.contains(.capsLock)
+        let toggleFlags: UInt16 = capsLockOn ? 0x0004 : 0x0000
+        inputDispatcher.enqueueFocusIn(toggleFlags: toggleFlags)
+    }
+
+    public func handleDroppedMacFiles(_ urls: [URL], at remotePoint: (x: UInt16, y: UInt16)?) {
+        let localURLs = urls.filter(\.isFileURL)
+        guard !localURLs.isEmpty else { return }
+        guard profile.clipboardEnabled else {
+            showClipboardStatus("请先开启双向剪贴板以拖放文件")
+            return
+        }
+        guard let session = rdpSession, sessionState.isConnected, clipboardReadyReceived else {
+            showClipboardStatus("Windows 会话或剪贴板未就绪")
+            return
+        }
+
+        let itemCount = localURLs.count
+        activeClipboardEnumerationTask?.cancel()
+        let expectedGen = sessionGeneration
+        activeClipboardEnumerationTask = Task { [weak self] in
+            let entries = await Task.detached(priority: .userInitiated) {
+                ClipboardFileHelper.enumerateLocalFiles(from: localURLs)
+            }.value
+            guard !Task.isCancelled,
+                  let self,
+                  self.sessionGeneration == expectedGen,
+                  self.profile.clipboardEnabled,
+                  self.sessionState.isConnected,
+                  let activeSession = self.rdpSession,
+                  activeSession == session,
+                  !entries.isEmpty else {
+                return
+            }
+            self.announceLocalFiles(entries, on: activeSession)
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled,
+                  self.sessionGeneration == expectedGen,
+                  self.sessionState.isConnected else {
+                return
+            }
+            if let remotePoint {
+                self.sendMouse(flags: 0x0800, x: remotePoint.x, y: remotePoint.y)
+                self.sendMouse(flags: 0x8000 | 0x1000, x: remotePoint.x, y: remotePoint.y)
+                self.sendMouse(flags: 0x1000, x: remotePoint.x, y: remotePoint.y)
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                guard !Task.isCancelled,
+                      self.sessionGeneration == expectedGen,
+                      self.sessionState.isConnected else {
+                    return
+                }
+            }
+            self.sendScancodeEvents([
+                RDPKeyEvent(scancode: .lCtrl, isDown: true),
+                RDPKeyEvent(scancode: .keyV, isDown: true),
+                RDPKeyEvent(scancode: .keyV, isDown: false),
+                RDPKeyEvent(scancode: .lCtrl, isDown: false)
+            ])
+            self.showClipboardStatus("已拖放 \(itemCount) 个项目到 Windows（已自动粘贴）")
+        }
+    }
+
+    public func releaseAllStuckKeys() {
+        let events = desktopView?.shortcutTranslator.releaseAllKeys()
+            ?? railShortcutTranslator?.releaseAllKeys()
+            ?? []
+        sendScancodeEvents(events)
+    }
+
+    // MARK: - RemoteApp / RAIL Control
+
+    public func executeRemoteApp(_ app: RemoteAppDefinition) {
+        guard let session = rdpSession, sessionState.isConnected, launchMode.isRemoteApp else { return }
+        railExecError = nil
+        let sent = app.program.withCString { progC in
+            app.workingDirectory.withCString { dirC in
+                app.arguments.withCString { argsC in
+                    wim_rdp_rail_execute(session, progC, dirC, argsC)
+                }
+            }
+        }
+        AppLogger.rdp.info("RAIL ClientExecute sent=\(sent, privacy: .public)")
+        if !sent {
+            railExecError = RailExecError(execResult: 0x0006, rawResult: 0, exeOrFile: app.program)
+        }
+    }
+
+    public func activateRailWindow(_ windowId: UInt32, enabled: Bool) {
+        guard let session = rdpSession, sessionState.isConnected, launchMode.isRemoteApp else { return }
+        _ = wim_rdp_rail_activate_window(session, windowId, enabled)
+    }
+
+    public func moveRailWindow(_ windowId: UInt32, remoteRect: CGRect) {
+        guard let session = rdpSession, sessionState.isConnected, launchMode.isRemoteApp else { return }
+        let left = Int16(clamping: Int(remoteRect.minX.rounded()))
+        let top = Int16(clamping: Int(remoteRect.minY.rounded()))
+        let right = Int16(clamping: Int(remoteRect.maxX.rounded()))
+        let bottom = Int16(clamping: Int(remoteRect.maxY.rounded()))
+        _ = wim_rdp_rail_window_move(session, windowId, left, top, right, bottom)
+    }
+
+    public func closeRailWindow(_ windowId: UInt32) {
+        guard let session = rdpSession, sessionState.isConnected, launchMode.isRemoteApp else { return }
+        _ = wim_rdp_rail_syscommand(session, windowId, RailWindowFieldFlags.scClose)
+    }
+
+    public func minimizeRailWindow(_ windowId: UInt32) {
+        guard let session = rdpSession, sessionState.isConnected, launchMode.isRemoteApp else { return }
+        _ = wim_rdp_rail_syscommand(session, windowId, RailWindowFieldFlags.scMinimize)
+    }
+
+    public func restoreRailWindow(_ windowId: UInt32) {
+        guard let session = rdpSession, sessionState.isConnected, launchMode.isRemoteApp else { return }
+        _ = wim_rdp_rail_syscommand(session, windowId, RailWindowFieldFlags.scRestore)
+    }
+
+    public func clearRailExecError() {
+        railExecError = nil
+    }
+
+    public func requestRailAppId(_ windowId: UInt32) {
+        guard let session = rdpSession, sessionState.isConnected, launchMode.isRemoteApp, windowId != 0 else { return }
+        _ = wim_rdp_rail_get_appid(session, windowId)
+    }
+
+    public func sendCtrlAltDel() {
+        sendScancodeEvents(ShortcutTranslator.ctrlAltDelSequence())
+    }
+
+    public func sendWindowsKey() {
+        sendScancodeEvents(ShortcutTranslator.windowsKeySequence())
+    }
+
+    public func sendAltTab() {
+        sendScancodeEvents(ShortcutTranslator.altTabSequence())
+    }
+
+    public func sendAltF4() {
+        sendScancodeEvents(ShortcutTranslator.altF4Sequence())
+    }
+
+    public func sendPrintScreen() {
+        sendScancodeEvents(ShortcutTranslator.printScreenSequence())
+    }
+
+    public func syncClipboardFromMacIfNeeded(force: Bool = false) {
+        guard profile.clipboardEnabled,
+              sessionState.isConnected,
+              clipboardReadyReceived,
+              let session = rdpSession else { return }
+        let pb = NSPasteboard.general
+        guard force || pb.changeCount != lastPasteboardChangeCount else { return }
+        lastPasteboardChangeCount = pb.changeCount
+
+        let fileURLs = (pb.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL])?.filter(\.isFileURL) ?? []
+
+        if !fileURLs.isEmpty {
+            lastInjectedFromWindowsText = nil
+            lastInjectedFromWindowsImageDigest = nil
+            let normalizedPaths = fileURLs.map { $0.standardizedFileURL.path }
+            if normalizedPaths == lastInjectedFromWindowsFilePaths {
+                return
+            }
+            lastInjectedFromWindowsFilePaths = nil
+
+            activeClipboardEnumerationTask?.cancel()
+            let expectedGen = sessionGeneration
+            activeClipboardEnumerationTask = Task { [weak self] in
+                let entries = await Task.detached(priority: .userInitiated) {
+                    ClipboardFileHelper.enumerateLocalFiles(from: fileURLs)
+                }.value
+                guard !Task.isCancelled,
+                      let self,
+                      self.sessionGeneration == expectedGen,
+                      self.profile.clipboardEnabled,
+                      self.sessionState.isConnected,
+                      let activeSession = self.rdpSession,
+                      activeSession == session,
+                      !entries.isEmpty else {
+                    return
+                }
+                self.announceLocalFiles(entries, on: activeSession)
+            }
+            return
+        }
+
+        lastInjectedFromWindowsFilePaths = nil
+        if let text = pb.string(forType: .string) {
+            lastInjectedFromWindowsImageDigest = nil
+            if text == lastInjectedFromWindowsText {
+                if !force {
+                    lastInjectedFromWindowsText = nil
+                }
+                return
+            }
+            lastInjectedFromWindowsText = nil
+
+            guard let utf16Data = ClipboardTextCodec.encodeForWindowsIfWithinLimit(text) else {
+                AppLogger.clipboard.notice("Skipped outgoing clipboard text exceeding size limit")
+                return
+            }
+            utf16Data.withUnsafeBytes { rawBuffer in
+                guard let ptr = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return }
+                _ = wim_rdp_clipboard_announce_utf16(session, ptr, utf16Data.count)
+            }
+            return
+        }
+
+        lastInjectedFromWindowsText = nil
+        let rawPng = pb.data(forType: .png)
+        guard let rawImageData = rawPng ?? pb.data(forType: .tiff) ?? pb.data(forType: NSPasteboard.PasteboardType("public.jpeg")) else {
+            return
+        }
+
+        if let rawPng, ClipboardImageCodec.sha256Digest(rawPng) == lastInjectedFromWindowsImageDigest {
+            if !force {
+                lastInjectedFromWindowsImageDigest = nil
+            }
+            return
+        }
+
+        activeClipboardImageTask?.cancel()
+        let expectedGen = sessionGeneration
+        activeClipboardImageTask = Task { [weak self] in
+            let encoded = await Task.detached(priority: .userInitiated) {
+                ClipboardImageCodec.encodeForWindows(imageData: rawImageData)
+            }.value
+            guard !Task.isCancelled,
+                  let self,
+                  self.sessionGeneration == expectedGen,
+                  self.profile.clipboardEnabled,
+                  self.sessionState.isConnected,
+                  let activeSession = self.rdpSession,
+                  activeSession == session else {
+                return
+            }
+            guard let encoded else {
+                AppLogger.clipboard.notice("Skipped outgoing clipboard image exceeding limits or unsupported format")
+                return
+            }
+            let encodedDigest = ClipboardImageCodec.sha256Digest(encoded.pngData)
+            if encodedDigest == self.lastInjectedFromWindowsImageDigest {
+                if !force {
+                    self.lastInjectedFromWindowsImageDigest = nil
+                }
+                return
+            }
+            self.lastInjectedFromWindowsImageDigest = nil
+            encoded.pngData.withUnsafeBytes { pngBuf in
+                encoded.dibData.withUnsafeBytes { dibBuf in
+                    guard let pngPtr = pngBuf.bindMemory(to: UInt8.self).baseAddress,
+                          let dibPtr = dibBuf.bindMemory(to: UInt8.self).baseAddress else {
+                        return
+                    }
+                    _ = wim_rdp_clipboard_announce_image(
+                        activeSession,
+                        pngPtr,
+                        encoded.pngData.count,
+                        dibPtr,
+                        encoded.dibData.count
+                    )
+                }
+            }
+        }
+    }
+
+    private func announceLocalFiles(_ entries: [LocalClipboardFileEntry], on session: OpaquePointer) {
+        var cStrings: [(UnsafeMutablePointer<CChar>, UnsafeMutablePointer<CChar>)] = []
+        var cEntries: [WIMLocalClipboardFile] = []
+        cStrings.reserveCapacity(entries.count)
+        cEntries.reserveCapacity(entries.count)
+
+        for entry in entries {
+            guard let lp = strdup(entry.localPath) else { continue }
+            guard let rp = strdup(entry.relativeWindowsPath) else {
+                free(lp)
+                continue
+            }
+            cStrings.append((lp, rp))
+            cEntries.append(
+                WIMLocalClipboardFile(
+                    localPath: lp,
+                    relativeWindowsPath: rp,
+                    fileSize: entry.fileSize,
+                    lastWriteTimeUnixSec: entry.lastWriteTimeUnixSec,
+                    isDirectory: entry.isDirectory
+                )
+            )
+        }
+
+        defer {
+            for (lp, rp) in cStrings {
+                free(lp)
+                free(rp)
+            }
+        }
+
+        guard !cEntries.isEmpty else { return }
+        _ = cEntries.withUnsafeBufferPointer { buf in
+            wim_rdp_clipboard_announce_files(session, buf.baseAddress, buf.count)
+        }
+    }
+
+    // MARK: - Private RDP Session Wiring
+
+    private func beginRDPSession(usingReconnectCookie: Bool) {
+        teardownRDPSession()
+        certGate.resetForNewSession()
+        clipboardReadyReceived = false
+
+        sessionGeneration &+= 1
+        let expectedGen = sessionGeneration
+        let proxy = CallbackProxy(controller: self, generation: expectedGen)
+        activeCallbackProxy = proxy
+
+        let normalized = CoordinateMapper.normalizeRemoteDimensions(
+            logicalSize: desiredLogicalSize,
+            backingScaleFactor: desiredBackingScale,
+            retinaEnabled: profile.retinaEnabled
+        )
+        let parsed = profile.parsedDomainAndUser
+        usedReconnectCookieInCurrentAttempt = usingReconnectCookie && hasReconnectCookie
+
+        var callbacks = WIMRDPCallbacks()
+        callbacks.userData = Unmanaged.passUnretained(proxy).toOpaque()
+        callbacks.onConnected = { userData, width, height in
+            guard let userData else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.handleConnected(width: Int(width), height: Int(height))
+            }
+        }
+        callbacks.onDisconnected = { userData, errorCode, errorName, isLogoff, isAuth, isCert, message in
+            guard let userData else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            let errNameStr = errorName.map { String(cString: $0) } ?? ""
+            let msgStr = message.map { String(cString: $0) } ?? ""
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.handleDisconnected(
+                    errorCode: errorCode,
+                    errorName: errNameStr,
+                    isRemoteLogoff: isLogoff,
+                    isAuthFailure: isAuth,
+                    isCertRejected: isCert,
+                    message: msgStr
+                )
+            }
+        }
+        callbacks.onDesktopResize = { userData, width, height in
+            guard let userData else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.handleDesktopResize(width: Int(width), height: Int(height))
+            }
+        }
+        callbacks.onFrameUpdated = { userData, _, _, _, _ in
+            guard let userData else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            proxy.controller?.frameTargetBox.markDirty()
+        }
+        callbacks.onDisplayControlReady = { userData, _ in
+            guard let userData else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.handleDisplayControlReady()
+            }
+        }
+        callbacks.onVerifyCertificate = { userData, host, port, cn, subject, issuer, fp, _ in
+            guard let userData else { return 0 }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            guard let controller = proxy.controller else { return 0 }
+            return controller.verifyCertificateSync(
+                host: host.map { String(cString: $0) } ?? "",
+                port: Int(port),
+                commonName: cn.map { String(cString: $0) } ?? "",
+                subject: subject.map { String(cString: $0) } ?? "",
+                issuer: issuer.map { String(cString: $0) } ?? "",
+                fingerprint: fp.map { String(cString: $0) } ?? "",
+                changedFromOldFingerprint: nil
+            )
+        }
+        callbacks.onVerifyChangedCertificate = { userData, host, port, cn, subject, issuer, newFp, _, _, oldFp, _ in
+            guard let userData else { return 0 }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            guard let controller = proxy.controller else { return 0 }
+            return controller.verifyCertificateSync(
+                host: host.map { String(cString: $0) } ?? "",
+                port: Int(port),
+                commonName: cn.map { String(cString: $0) } ?? "",
+                subject: subject.map { String(cString: $0) } ?? "",
+                issuer: issuer.map { String(cString: $0) } ?? "",
+                fingerprint: newFp.map { String(cString: $0) } ?? "",
+                changedFromOldFingerprint: oldFp.map { String(cString: $0) } ?? ""
+            )
+        }
+        callbacks.onClipboardDataReceived = { userData, dataPtr, byteLength in
+            guard let userData, let dataPtr, byteLength > 0 else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            let data = Data(bytes: dataPtr, count: byteLength)
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.handleClipboardDataFromWindows(data)
+            }
+        }
+        callbacks.onClipboardImageReceived = { userData, dataPtr, byteLength, isPng in
+            guard let userData, let dataPtr, byteLength > 0 else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            let data = Data(bytes: dataPtr, count: byteLength)
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.handleClipboardImageFromWindows(data, isPng: isPng)
+            }
+        }
+        callbacks.onClipboardReady = { userData in
+            guard let userData else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.handleClipboardReady()
+            }
+        }
+        callbacks.onClipboardFilesAnnounced = { userData, itemsPtr, count in
+            guard let userData, let itemsPtr, count > 0 else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            var entries: [RemoteClipboardFileEntry] = []
+            entries.reserveCapacity(count)
+            for item in UnsafeBufferPointer(start: itemsPtr, count: count) {
+                let path = item.relativePath.map { String(cString: $0) } ?? ""
+                entries.append(
+                    RemoteClipboardFileEntry(
+                        listIndex: item.listIndex,
+                        relativePath: path,
+                        fileSize: item.fileSize,
+                        hasFileSize: item.hasFileSize,
+                        isDirectory: item.isDirectory
+                    )
+                )
+            }
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.handleClipboardFilesAnnounced(entries)
+            }
+        }
+        callbacks.onClipboardFileContentsResponse = { userData, streamId, ok, dataPtr, byteLength in
+            guard let userData else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            let payload: Data?
+            if ok {
+                payload = (byteLength > 0 && dataPtr != nil)
+                    ? Data(bytes: dataPtr!, count: byteLength)
+                    : Data()
+            } else {
+                payload = nil
+            }
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.handleClipboardFileContentsResponse(streamId: streamId, data: payload)
+            }
+        }
+        callbacks.onSessionInfo = { userData, sessionId, hasCookie, logonId, randomBitsPtr in
+            guard let userData else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            var bits: [UInt8]?
+            if hasCookie, let randomBitsPtr {
+                bits = Array(UnsafeBufferPointer(start: randomBitsPtr, count: 16))
+            }
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.handleSessionInfo(sessionId: sessionId, hasCookie: hasCookie, logonId: logonId, randomBits: bits)
+            }
+        }
+        callbacks.onRailReady = { userData in
+            guard let userData else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.handleRailReady()
+            }
+        }
+        callbacks.onRailExecResult = { userData, execResult, rawResult, exePtr in
+            guard let userData else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            let exeStr = exePtr.map { String(cString: $0) } ?? ""
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.handleRailExecResult(execResult: execResult, rawResult: rawResult, exeOrFile: exeStr)
+            }
+        }
+        callbacks.onRailWindowState = { userData, statePtr in
+            guard let userData, let statePtr else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            let s = statePtr.pointee
+            let titleStr = s.title.map { String(cString: $0) } ?? ""
+            let payload = RailWindowUpdatePayload(
+                windowId: s.windowId,
+                ownerWindowId: s.ownerWindowId,
+                fieldFlags: s.fieldFlags,
+                style: s.style,
+                extendedStyle: s.extendedStyle,
+                showState: s.showState,
+                title: titleStr,
+                windowOffsetX: s.windowOffsetX,
+                windowOffsetY: s.windowOffsetY,
+                windowWidth: s.windowWidth,
+                windowHeight: s.windowHeight,
+                visibleOffsetX: s.visibleOffsetX,
+                visibleOffsetY: s.visibleOffsetY,
+                clientOffsetX: s.clientOffsetX,
+                clientOffsetY: s.clientOffsetY,
+                clientAreaWidth: s.clientAreaWidth,
+                clientAreaHeight: s.clientAreaHeight,
+                isNew: s.isNew
+            )
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.handleRailWindowState(payload)
+            }
+        }
+        callbacks.onRailWindowDeleted = { userData, windowId in
+            guard let userData else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.handleRailWindowDeleted(windowId)
+            }
+        }
+        callbacks.onRailZOrderChanged = { userData, activeWindowId, windowIdsPtr, count in
+            guard let userData else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            var ids: [UInt32] = []
+            if let windowIdsPtr, count > 0 {
+                ids = Array(UnsafeBufferPointer(start: windowIdsPtr, count: count))
+            }
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.onRailZOrderChanged?(activeWindowId, ids)
+            }
+        }
+        callbacks.onRailWindowIcon = { userData, iconPtr in
+            guard let userData, let iconPtr else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            let ic = iconPtr.pointee
+            let bitsColor = (ic.bitsColor != nil && ic.cbBitsColor > 0)
+                ? Data(bytes: ic.bitsColor, count: Int(ic.cbBitsColor))
+                : Data()
+            let bitsMask = (ic.bitsMask != nil && ic.cbBitsMask > 0)
+                ? Data(bytes: ic.bitsMask, count: Int(ic.cbBitsMask))
+                : Data()
+            let colorTable = (ic.colorTable != nil && ic.cbColorTable > 0)
+                ? Data(bytes: ic.colorTable, count: Int(ic.cbColorTable))
+                : Data()
+            let payload = RailWindowIconPayload(
+                windowId: ic.windowId,
+                cacheId: ic.cacheId,
+                cacheEntry: ic.cacheEntry,
+                bpp: ic.bpp,
+                width: ic.width,
+                height: ic.height,
+                isBig: ic.isBig,
+                bitsColor: bitsColor,
+                bitsMask: bitsMask,
+                colorTable: colorTable
+            )
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.handleRailWindowIcon(payload)
+            }
+        }
+        callbacks.onRailWindowCachedIcon = { userData, windowId, cacheId, cacheEntry, isBig in
+            guard let userData else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.handleRailWindowCachedIcon(
+                    windowId: windowId,
+                    cacheId: cacheId,
+                    cacheEntry: cacheEntry,
+                    isBig: isBig
+                )
+            }
+        }
+        callbacks.onRailAppId = { userData, windowId, appIdPtr in
+            guard let userData, let appIdPtr else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            let appId = String(cString: appIdPtr)
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.handleRailAppId(windowId: windowId, appId: appId)
+            }
+        }
+        callbacks.onPointerSet = { userData, pixelsPtr, width, height, hotX, hotY in
+            guard let userData, let pixelsPtr, width > 0, height > 0 else { return }
+            let byteCount = Int(width) * Int(height) * 4
+            guard byteCount > 0 else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            let data = Data(bytes: pixelsPtr, count: byteCount)
+            let w = Int(width)
+            let h = Int(height)
+            let hx = Int(hotX)
+            let hy = Int(hotY)
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.handlePointerSet(bgraData: data, width: w, height: h, hotX: hx, hotY: hy)
+            }
+        }
+        callbacks.onPointerSetNull = { userData in
+            guard let userData else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.applyRemoteCursorState(.hidden)
+            }
+        }
+        callbacks.onPointerSetDefault = { userData in
+            guard let userData else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.applyRemoteCursorState(.defaultArrow)
+            }
+        }
+
+        let appSpec = launchMode.remoteApp
+        let railProgram = appSpec?.program ?? ""
+        let railWorkDir = appSpec?.workingDirectory ?? ""
+        let railArgs = appSpec?.arguments ?? ""
+        let rawSharedPath = profile.sharedFolderPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let validSharedPath: String = (!rawSharedPath.isEmpty && FileManager.default.fileExists(atPath: rawSharedPath))
+            ? rawSharedPath
+            : ""
+        let validSharedName: String = validSharedPath.isEmpty
+            ? ""
+            : Self.sanitizedDriveShareName(for: validSharedPath)
+
+        let createdSession: OpaquePointer? = profile.host.withCString { hostC in
+            parsed.user.withCString { userC in
+                activePassword.withCString { passC in
+                    parsed.domain.withCString { domainC in
+                        railProgram.withCString { railProgC in
+                            railWorkDir.withCString { railDirC in
+                                railArgs.withCString { railArgsC in
+                                    validSharedPath.withCString { sharePathC in
+                                        validSharedName.withCString { shareNameC in
+                                            var config = WIMRDPConfig()
+                                            config.host = hostC
+                                            config.port = UInt16(profile.port)
+                                            config.username = userC
+                                            config.password = passC
+                                            config.domain = domainC
+                                            config.initialWidth = UInt32(normalized.width)
+                                            config.initialHeight = UInt32(normalized.height)
+                                            config.desktopScaleFactor = UInt32(normalized.desktopScaleFactor)
+                                            config.clipboardEnabled = profile.clipboardEnabled
+                                            config.hasReconnectCookie = usingReconnectCookie && hasReconnectCookie
+                                            config.reconnectLogonId = reconnectLogonId
+                                            config.remoteAppMode = launchMode.isRemoteApp
+                                            config.remoteAppProgram = railProgC
+                                            config.remoteAppWorkingDir = railDirC
+                                            config.remoteAppArguments = railArgsC
+                                            config.audioEnabled = profile.audioEnabled
+                                            config.sharedFolderPath = validSharedPath.isEmpty ? nil : sharePathC
+                                            config.sharedFolderName = validSharedName.isEmpty ? nil : shareNameC
+                                            if config.hasReconnectCookie {
+                                                withUnsafeMutableBytes(of: &config.reconnectRandomBits) { dst in
+                                                    reconnectRandomBits.withUnsafeBytes { src in
+                                                        dst.copyMemory(from: src)
+                                                    }
+                                                }
+                                            }
+                                            return wim_rdp_session_create(&config, callbacks)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        guard let createdSession else {
+            _ = stateMachine.didDisconnect(
+                userInitiated: false,
+                isRemoteLogoff: false,
+                isAuthFailure: false,
+                isCertRejected: false,
+                errorMessage: "初始化 RDP 会话失败"
+            )
+            syncStateFromMachine()
+            return
+        }
+
+        rdpSession = createdSession
+        inputDispatcher.attach(session: createdSession)
+        desktopView?.attachSession(createdSession)
+        if !wim_rdp_connect(createdSession) {
+            teardownRDPSession()
+            _ = stateMachine.didDisconnect(
+                userInitiated: false,
+                isRemoteLogoff: false,
+                isAuthFailure: false,
+                isCertRejected: false,
+                errorMessage: "启动连接线程失败"
+            )
+            syncStateFromMachine()
+        }
+    }
+
+    private func teardownRDPSession(onComplete: (@MainActor @Sendable () -> Void)? = nil) {
+        sessionGeneration &+= 1
+        stopClipboardPolling()
+        resizeDebounceWorkItem?.cancel()
+        resizeWatchdogWorkItem?.cancel()
+        wakeConnectWorkItem?.cancel()
+        wakeConnectWorkItem = nil
+        displayControlSupported = false
+        clipboardReadyReceived = false
+        railReady = false
+        railExecError = nil
+        railWindows.removeAll()
+        railIconCache.clear()
+        onRailWindowsUpdated?([:])
+        pendingCertificateChallenge = nil
+        awaitingCertResolution = false
+        certGate.cancelAll()
+        inputDispatcher.detachAndDrain()
+        desktopView?.attachSession(nil)
+        if let session = rdpSession {
+            let box = SessionDestroyBox(session: session, proxy: activeCallbackProxy)
+            rdpSession = nil
+            activeCallbackProxy = nil
+            DispatchQueue.global(qos: .userInitiated).async {
+                withExtendedLifetime(box.proxy) {
+                    wim_rdp_session_destroy(box.session)
+                }
+                if let onComplete {
+                    Task { @MainActor in
+                        onComplete()
+                    }
+                }
+            }
+        } else {
+            activeCallbackProxy = nil
+            onComplete?()
+        }
+    }
+
+    // MARK: - Worker Callback Handlers
+
+    private func handleConnected(width: Int, height: Int) {
+        remoteSize = CGSize(width: width, height: height)
+        AppLogger.rdp.info("Connected desktop \(width, privacy: .public)x\(height, privacy: .public), dispReady=\(self.displayControlSupported, privacy: .public)")
+        stateMachine.didConnect(
+            sessionId: currentSessionId,
+            wasReconnectAttempt: isReconnectAttempt,
+            usedReconnectCookie: usedReconnectCookieInCurrentAttempt
+        )
+        isReconnectAttempt = false
+        syncStateFromMachine()
+        scheduleAutoDismissForRestoredNotice()
+        startClipboardPollingIfNeeded()
+
+        var updated = profile
+        updated.lastConnectedAt = Date()
+        profile = updated
+        onProfileUpdated(updated)
+
+        if displayControlSupported {
+            sendCurrentMonitorLayout()
+        }
+    }
+
+    private func handleDisconnected(
+        errorCode: UInt32,
+        errorName: String,
+        isRemoteLogoff: Bool,
+        isAuthFailure: Bool,
+        isCertRejected: Bool,
+        message: String
+    ) {
+        stopClipboardPolling()
+        releaseAllStuckKeys()
+        teardownRDPSession()
+        lastFailureWasAuth = isAuthFailure
+
+        if isRemoteLogoff {
+            hasReconnectCookie = false
+            reconnectLogonId = 0
+            reconnectRandomBits = [UInt8](repeating: 0, count: 16)
+            currentSessionId = nil
+        }
+
+        AppLogger.rdp.info("Session disconnected code=\(errorCode, privacy: .public) name=\(errorName, privacy: .public) logoff=\(isRemoteLogoff, privacy: .public)")
+
+        let friendlyError = humanReadableError(
+            errorCode: errorCode,
+            isAuthFailure: isAuthFailure,
+            isCertRejected: isCertRejected,
+            fallback: message
+        )
+
+        let action = stateMachine.didDisconnect(
+            userInitiated: userInitiatedDisconnect,
+            isRemoteLogoff: isRemoteLogoff,
+            isAuthFailure: isAuthFailure,
+            isCertRejected: isCertRejected,
+            errorMessage: friendlyError
+        )
+        syncStateFromMachine()
+        executeReconnectAction(action)
+    }
+
+    private func handleDesktopResize(width: Int, height: Int) {
+        remoteSize = CGSize(width: width, height: height)
+        if width > 0 && height > 0 {
+            awaitingResizeTarget = nil
+            resizeWatchdogWorkItem?.cancel()
+        }
+        stateMachine.updateDisplayMode(.native)
+        syncStateFromMachine()
+    }
+
+    private func handleDisplayControlReady() {
+        AppLogger.rdp.info("Display control channel ready")
+        displayControlSupported = true
+        if sessionState.isConnected {
+            sendCurrentMonitorLayout()
+        }
+    }
+
+    private func handleSessionInfo(sessionId: UInt32, hasCookie: Bool, logonId: UInt32, randomBits: [UInt8]?) {
+        if sessionId != 0 {
+            currentSessionId = sessionId
+        }
+        if hasCookie, let randomBits, randomBits.count == 16 {
+            hasReconnectCookie = true
+            reconnectLogonId = logonId
+            reconnectRandomBits = randomBits
+        }
+    }
+
+    private func handleRailReady() {
+        railReady = true
+        AppLogger.rdp.info("RemoteApp RAIL channel ready")
+    }
+
+    private func handleRailExecResult(execResult: UInt16, rawResult: UInt32, exeOrFile: String) {
+        if execResult == 0 {
+            railExecError = nil
+            AppLogger.rdp.info("RemoteApp executed successfully")
+        } else {
+            AppLogger.rdp.error("RemoteApp execute failed code=\(execResult, privacy: .public) raw=\(rawResult, privacy: .public)")
+            railExecError = RailExecError(execResult: execResult, rawResult: rawResult, exeOrFile: exeOrFile)
+        }
+    }
+
+    private func handleRailWindowState(_ update: RailWindowUpdatePayload) {
+        var model = railWindows[update.windowId] ?? RailWindowModel(windowId: update.windowId)
+        model.apply(update)
+        railWindows[update.windowId] = model
+        onRailWindowsUpdated?(railWindows)
+    }
+
+    private func handleRailWindowDeleted(_ windowId: UInt32) {
+        railWindows.removeValue(forKey: windowId)
+        onRailWindowsUpdated?(railWindows)
+    }
+
+    private func handleRailWindowIcon(_ payload: RailWindowIconPayload) {
+        if let cgImage = RailIconDecoder.decodeIcon(payload) {
+            railIconCache.store(cgImage, cacheId: payload.cacheId, cacheEntry: payload.cacheEntry)
+            onRailWindowIconUpdated?(payload.windowId, cgImage, payload.isBig)
+        }
+    }
+
+    private func handleRailWindowCachedIcon(windowId: UInt32, cacheId: UInt32, cacheEntry: UInt32, isBig: Bool) {
+        if let cgImage = railIconCache.lookup(cacheId: cacheId, cacheEntry: cacheEntry) {
+            onRailWindowIconUpdated?(windowId, cgImage, isBig)
+        }
+    }
+
+    private func handleRailAppId(windowId: UInt32, appId: String) {
+        let trimmed = appId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        onRailAppIdReceived?(windowId, trimmed)
+    }
+
+    private func handleClipboardDataFromWindows(_ utf16Data: Data) {
+        guard profile.clipboardEnabled, sessionState.isConnected else { return }
+        guard let decoded = ClipboardTextCodec.decodeFromWindows(utf16Data) else { return }
+
+        AppLogger.clipboard.info("Applied remote clipboard text (bytes=\(utf16Data.count, privacy: .public))")
+        lastInjectedFromWindowsFilePaths = nil
+        lastInjectedFromWindowsImageDigest = nil
+        lastInjectedFromWindowsText = decoded
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(decoded, forType: .string)
+        lastPasteboardChangeCount = pb.changeCount
+    }
+
+    private func handleClipboardImageFromWindows(_ rawData: Data, isPng: Bool) {
+        guard profile.clipboardEnabled, sessionState.isConnected else { return }
+        activeClipboardImageTask?.cancel()
+        let expectedGen = sessionGeneration
+
+        activeClipboardImageTask = Task { [weak self] in
+            let pngData = await Task.detached(priority: .userInitiated) {
+                ClipboardImageCodec.decodeFromWindows(rawData, isPng: isPng)
+            }.value
+            guard !Task.isCancelled,
+                  let self,
+                  self.sessionGeneration == expectedGen,
+                  self.profile.clipboardEnabled,
+                  self.sessionState.isConnected,
+                  let pngData else {
+                return
+            }
+
+            let tiffData = await Task.detached(priority: .userInitiated) {
+                NSImage(data: pngData)?.tiffRepresentation
+            }.value
+            guard !Task.isCancelled,
+                  self.sessionGeneration == expectedGen,
+                  self.profile.clipboardEnabled,
+                  self.sessionState.isConnected else {
+                return
+            }
+
+            let digest = ClipboardImageCodec.sha256Digest(pngData)
+            self.lastInjectedFromWindowsText = nil
+            self.lastInjectedFromWindowsFilePaths = nil
+            self.lastInjectedFromWindowsImageDigest = digest
+
+            let item = NSPasteboardItem()
+            item.setData(pngData, forType: .png)
+            if let tiffData {
+                item.setData(tiffData, forType: .tiff)
+            }
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.writeObjects([item])
+            self.lastPasteboardChangeCount = pb.changeCount
+
+            AppLogger.clipboard.info("Applied remote clipboard image (bytes=\(pngData.count, privacy: .public))")
+            self.showClipboardStatus("已同步远端图片，可在 Mac 粘贴")
+        }
+    }
+
+    private func handleClipboardReady() {
+        clipboardReadyReceived = true
+        if profile.clipboardEnabled && sessionState.isConnected {
+            syncClipboardFromMacIfNeeded(force: true)
+        }
+    }
+
+    private func handleClipboardFileContentsResponse(streamId: UInt32, data: Data?) {
+        completePendingFileRequest(streamId: streamId, data: data)
+    }
+
+    private func completePendingFileRequest(streamId: UInt32, data: Data?) {
+        if let req = pendingFileStreams.removeValue(forKey: streamId) {
+            req.timeoutWorkItem.cancel()
+            req.continuation.resume(returning: data)
+        }
+    }
+
+    private func handleClipboardFilesAnnounced(_ rawEntries: [RemoteClipboardFileEntry]) {
+        guard profile.clipboardEnabled, sessionState.isConnected, let activeSession = rdpSession else { return }
+
+        cancelPendingFileTransfers()
+        let expectedGen = sessionGeneration
+
+        activeFileTransferTask = Task { [weak self] in
+            guard let self else { return }
+
+            let sanitized: [(entry: RemoteClipboardFileEntry, relPosix: String)] = rawEntries.compactMap { entry in
+                guard let rel = ClipboardFileHelper.sanitizeRelativePath(entry.relativePath) else {
+                    return nil
+                }
+                return (entry, rel)
+            }
+            guard !sanitized.isEmpty else { return }
+
+            let clipDataId = self.nextClipLockId
+            self.nextClipLockId &+= 1
+            let locked = wim_rdp_clipboard_lock(activeSession, clipDataId)
+
+            defer {
+                if locked, self.sessionGeneration == expectedGen, self.rdpSession == activeSession {
+                    _ = wim_rdp_clipboard_unlock(activeSession, clipDataId)
+                }
+            }
+
+            var resolvedSizes: [UInt32: UInt64] = [:]
+            var totalBytes: UInt64 = 0
+            for item in sanitized where !item.entry.isDirectory {
+                if Task.isCancelled || self.sessionGeneration != expectedGen { return }
+                let fileSize: UInt64
+                if item.entry.hasFileSize {
+                    fileSize = item.entry.fileSize
+                } else if let queried = await self.requestRemoteFileSize(
+                    session: activeSession,
+                    listIndex: item.entry.listIndex,
+                    clipDataId: clipDataId,
+                    locked: locked
+                ) {
+                    fileSize = queried
+                } else {
+                    self.showClipboardStatus("读取远端文件大小失败")
+                    return
+                }
+                resolvedSizes[item.entry.listIndex] = fileSize
+                guard let nextTotal = ClipboardFileHelper.accumulateByteCount(totalBytes, adding: fileSize) else {
+                    self.showClipboardStatus("文件超过 512 MB 上限，已取消自动传输")
+                    return
+                }
+                totalBytes = nextTotal
+            }
+
+            let stagingDir: URL
+            do {
+                stagingDir = try ClipboardFileHelper.createStagingDirectory()
+            } catch {
+                AppLogger.clipboard.error("Failed to create clipboard staging dir: \(error.localizedDescription, privacy: .public)")
+                self.showClipboardStatus("创建临时文件目录失败")
+                return
+            }
+
+            self.showClipboardStatus("正在同步远端文件...", autoDismiss: false)
+
+            let fm = FileManager.default
+            var transferredBytes: UInt64 = 0
+            let chunkSize: UInt32 = 262_144
+
+            for item in sanitized {
+                if Task.isCancelled || self.sessionGeneration != expectedGen {
+                    try? fm.removeItem(at: stagingDir)
+                    return
+                }
+
+                let destURL = stagingDir.appendingPathComponent(item.relPosix)
+                if item.entry.isDirectory {
+                    do {
+                        try fm.createDirectory(at: destURL, withIntermediateDirectories: true)
+                    } catch {
+                        try? fm.removeItem(at: stagingDir)
+                        self.showClipboardStatus("创建本地文件夹失败")
+                        return
+                    }
+                    continue
+                }
+
+                do {
+                    try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                } catch {
+                    try? fm.removeItem(at: stagingDir)
+                    self.showClipboardStatus("创建本地目录失败")
+                    return
+                }
+
+                let expectedSize = resolvedSizes[item.entry.listIndex] ?? 0
+                if expectedSize == 0 {
+                    guard fm.createFile(atPath: destURL.path, contents: Data()) else {
+                        try? fm.removeItem(at: stagingDir)
+                        self.showClipboardStatus("创建本地空文件失败")
+                        return
+                    }
+                    continue
+                }
+
+                guard fm.createFile(atPath: destURL.path, contents: nil),
+                      let handle = try? FileHandle(forWritingTo: destURL) else {
+                    try? fm.removeItem(at: stagingDir)
+                    self.showClipboardStatus("写入本地文件失败")
+                    return
+                }
+
+                let (cancelledOrStale, failed) = await { () -> (Bool, Bool) in
+                    defer { try? handle.close() }
+                    var offset: UInt64 = 0
+                    while offset < expectedSize {
+                        if Task.isCancelled || self.sessionGeneration != expectedGen {
+                            return (true, false)
+                        }
+                        let remaining = expectedSize - offset
+                        let reqLen = UInt32(min(UInt64(chunkSize), remaining))
+                        guard let chunk = await self.requestRemoteFileRange(
+                            session: activeSession,
+                            listIndex: item.entry.listIndex,
+                            offset: offset,
+                            length: reqLen,
+                            clipDataId: clipDataId,
+                            locked: locked
+                        ),
+                        !chunk.isEmpty,
+                        UInt64(chunk.count) <= remaining,
+                        let nextTransferred = ClipboardFileHelper.accumulateByteCount(transferredBytes, adding: UInt64(chunk.count)) else {
+                            return (false, true)
+                        }
+                        do {
+                            try handle.write(contentsOf: chunk)
+                        } catch {
+                            return (false, true)
+                        }
+                        offset += UInt64(chunk.count)
+                        transferredBytes = nextTransferred
+                        if totalBytes > 512 * 1024 {
+                            let pct = min(100, Int((Double(transferredBytes) / Double(totalBytes)) * 100.0))
+                            self.showClipboardStatus("正在同步文件 (\(pct)%)...", autoDismiss: false)
+                        }
+                    }
+                    return (false, false)
+                }()
+
+                if cancelledOrStale {
+                    try? fm.removeItem(at: stagingDir)
+                    return
+                }
+                if failed {
+                    try? fm.removeItem(at: stagingDir)
+                    self.showClipboardStatus("文件传输中断")
+                    return
+                }
+            }
+
+            guard !Task.isCancelled, self.sessionGeneration == expectedGen else {
+                try? fm.removeItem(at: stagingDir)
+                return
+            }
+
+            let topLevelURLs = ClipboardFileHelper.topLevelStagingURLs(
+                in: stagingDir,
+                sanitizedRelativePaths: sanitized.map(\.relPosix)
+            )
+            guard !topLevelURLs.isEmpty else {
+                try? fm.removeItem(at: stagingDir)
+                return
+            }
+
+            self.lastInjectedFromWindowsText = nil
+            self.lastInjectedFromWindowsImageDigest = nil
+            self.lastInjectedFromWindowsFilePaths = topLevelURLs.map { $0.standardizedFileURL.path }
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.writeObjects(topLevelURLs as [NSURL])
+            self.lastPasteboardChangeCount = pb.changeCount
+
+            if let previousDir = self.lastStagingDirectoryURL,
+               previousDir.standardizedFileURL.path != stagingDir.standardizedFileURL.path {
+                try? fm.removeItem(at: previousDir)
+            }
+            self.lastStagingDirectoryURL = stagingDir
+
+            AppLogger.clipboard.info("Synced \(topLevelURLs.count, privacy: .public) remote file item(s) to Mac pasteboard")
+            self.showClipboardStatus("已同步 \(topLevelURLs.count) 项文件，可在 Mac 粘贴")
+        }
+    }
+
+    private func awaitRemoteFileStream(_ dispatchRequest: (UInt32) -> Bool) async -> Data? {
+        let streamId = nextFileStreamId
+        nextFileStreamId &+= 1
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let timeout = DispatchWorkItem { [weak self] in
+                    self?.completePendingFileRequest(streamId: streamId, data: nil)
+                }
+                self.pendingFileStreams[streamId] = PendingFileRequest(
+                    continuation: continuation,
+                    timeoutWorkItem: timeout
+                )
+                DispatchQueue.main.asyncAfter(deadline: .now() + 15.0, execute: timeout)
+                if !dispatchRequest(streamId) {
+                    self.completePendingFileRequest(streamId: streamId, data: nil)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.completePendingFileRequest(streamId: streamId, data: nil)
+            }
+        }
+    }
+
+    private func requestRemoteFileSize(
+        session: OpaquePointer,
+        listIndex: UInt32,
+        clipDataId: UInt32,
+        locked: Bool
+    ) async -> UInt64? {
+        let data = await awaitRemoteFileStream { streamId in
+            wim_rdp_clipboard_request_file_size(session, streamId, listIndex, locked, clipDataId)
+        }
+        guard let data, data.count >= 8 else { return nil }
+        var size: UInt64 = 0
+        for i in 0..<8 {
+            size |= UInt64(data[i]) << (i * 8)
+        }
+        return size
+    }
+
+    private func requestRemoteFileRange(
+        session: OpaquePointer,
+        listIndex: UInt32,
+        offset: UInt64,
+        length: UInt32,
+        clipDataId: UInt32,
+        locked: Bool
+    ) async -> Data? {
+        await awaitRemoteFileStream { streamId in
+            wim_rdp_clipboard_request_file_range(session, streamId, listIndex, offset, length, locked, clipDataId)
+        }
+    }
+
+    private func cancelPendingFileTransfers() {
+        activeClipboardEnumerationTask?.cancel()
+        activeClipboardEnumerationTask = nil
+        activeClipboardImageTask?.cancel()
+        activeClipboardImageTask = nil
+        activeFileTransferTask?.cancel()
+        activeFileTransferTask = nil
+        let pending = pendingFileStreams
+        pendingFileStreams.removeAll()
+        for (_, req) in pending {
+            req.timeoutWorkItem.cancel()
+            req.continuation.resume(returning: nil)
+        }
+        clipboardStatusDismissTask?.cancel()
+        clipboardStatusDismissTask = nil
+        clipboardTransferStatus = nil
+    }
+
+    private func showClipboardStatus(_ message: String, autoDismiss: Bool = true) {
+        clipboardStatusDismissTask?.cancel()
+        clipboardStatusDismissTask = nil
+        clipboardTransferStatus = message
+        guard autoDismiss else { return }
+        clipboardStatusDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.clipboardTransferStatus = nil
+        }
+    }
+
+    nonisolated private func verifyCertificateSync(
+        host: String,
+        port: Int,
+        commonName: String,
+        subject: String,
+        issuer: String,
+        fingerprint: String,
+        changedFromOldFingerprint: String?
+    ) -> UInt32 {
+        let trimmedFingerprint = fingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedFingerprint.isEmpty else { return 0 }
+        let eval = trustStore.evaluate(host: host, port: port, fingerprint: trimmedFingerprint)
+        if case .trusted = eval, changedFromOldFingerprint == nil {
+            return 1
+        }
+
+        let challenge: CertificateChallenge
+        switch eval {
+        case .mismatch(let stored):
+            challenge = CertificateChallenge(
+                host: host,
+                port: port,
+                commonName: commonName,
+                subject: subject,
+                issuer: issuer,
+                fingerprint: fingerprint,
+                isMismatch: true,
+                previousFingerprint: stored.sha256Fingerprint,
+                previousTrustedAt: stored.trustedAt
+            )
+        default:
+            challenge = CertificateChallenge(
+                host: host,
+                port: port,
+                commonName: commonName,
+                subject: subject,
+                issuer: issuer,
+                fingerprint: fingerprint,
+                isMismatch: changedFromOldFingerprint != nil,
+                previousFingerprint: changedFromOldFingerprint,
+                previousTrustedAt: nil
+            )
+        }
+
+        return certGate.waitForDecision { [weak self] in
+            guard let self else { return }
+            self.awaitingCertResolution = true
+            self.pendingCertificateChallenge = challenge
+        }
+    }
+
+    // MARK: - System Observers & Timers
+
+    private func setupSystemObservers() {
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.wakeConnectWorkItem?.cancel()
+                self.wakeConnectWorkItem = nil
+                self.releaseAllStuckKeys()
+                let action = self.stateMachine.systemWillSleep()
+                self.executeReconnectAction(action)
+            }
+        }
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let action = self.stateMachine.systemDidWake()
+                self.syncStateFromMachine()
+                if action == .connectImmediately {
+                    self.teardownRDPSession()
+                    self.wakeConnectWorkItem?.cancel()
+                    let workItem = DispatchWorkItem { [weak self] in
+                        guard let self,
+                              !self.userInitiatedDisconnect,
+                              self.rdpSession == nil,
+                              (self.sessionState.isReconnecting || self.sessionState == .connecting) else { return }
+                        self.isReconnectAttempt = true
+                        self.beginRDPSession(usingReconnectCookie: self.hasReconnectCookie)
+                    }
+                    self.wakeConnectWorkItem = workItem
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: workItem)
+                }
+            }
+        }
+
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let status = path.status
+            Task { @MainActor in
+                guard let self else { return }
+                let previousStatus = self.lastNetworkStatus
+                self.lastNetworkStatus = status
+                guard status == .satisfied, previousStatus != .satisfied else { return }
+                guard self.rdpSession == nil else { return }
+                let action = self.stateMachine.networkBecameSatisfied()
+                if action == .connectImmediately {
+                    self.reconnectTimer?.invalidate()
+                    self.reconnectTimer = nil
+                    self.wakeConnectWorkItem?.cancel()
+                    self.wakeConnectWorkItem = nil
+                    self.isReconnectAttempt = true
+                    self.beginRDPSession(usingReconnectCookie: self.hasReconnectCookie)
+                }
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "io.github.wininmac.netmonitor"))
+        self.pathMonitor = monitor
+    }
+
+    private func executeReconnectAction(_ action: ReconnectAction) {
+        reconnectTimer?.invalidate()
+        reconnectTimer = nil
+
+        switch action {
+        case .none, .cancelPendingWork:
+            break
+        case .connectImmediately:
+            isReconnectAttempt = true
+            beginRDPSession(usingReconnectCookie: hasReconnectCookie)
+        case .scheduleRetry(let delaySeconds, _):
+            reconnectTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(delaySeconds), repeats: false) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, !self.userInitiatedDisconnect else { return }
+                    self.isReconnectAttempt = true
+                    self.beginRDPSession(usingReconnectCookie: self.hasReconnectCookie)
+                }
+            }
+        }
+    }
+
+    private func startClipboardPollingIfNeeded() {
+        stopClipboardPolling()
+        guard profile.clipboardEnabled, sessionState.isConnected else { return }
+        lastPasteboardChangeCount = NSPasteboard.general.changeCount
+        if clipboardReadyReceived {
+            syncClipboardFromMacIfNeeded(force: true)
+        }
+        clipboardPollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.syncClipboardFromMacIfNeeded()
+            }
+        }
+    }
+
+    private func stopClipboardPolling() {
+        clipboardPollTimer?.invalidate()
+        clipboardPollTimer = nil
+        cancelPendingFileTransfers()
+    }
+
+    private func scheduleAutoDismissForRestoredNotice() {
+        noticeDismissWorkItem?.cancel()
+        if case .connected(_, let notice) = sessionState, notice == .restoredOriginalSession {
+            let item = DispatchWorkItem { [weak self] in
+                self?.dismissNotice()
+            }
+            noticeDismissWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: item)
+        }
+    }
+
+    private func syncStateFromMachine() {
+        sessionState = stateMachine.state
+    }
+
+    private func humanReadableError(
+        errorCode: UInt32,
+        isAuthFailure: Bool,
+        isCertRejected: Bool,
+        fallback: String
+    ) -> String {
+        if isCertRejected {
+            return "未信任远端主机证书，连接已取消。"
+        }
+        if isAuthFailure {
+            return "用户名或密码验证失败，请核对凭据与 Windows 账户权限。"
+        }
+        if !fallback.isEmpty {
+            return fallback
+        }
+        return "连接已中断 (错误码: \(errorCode))"
+    }
+
+    private func handlePointerSet(bgraData: Data, width: Int, height: Int, hotX: Int, hotY: Int) {
+        let scaleFactor = profile.retinaEnabled ? 200 : 100
+        if let cursor = RemoteCursorDecoder.makeCursor(
+            bgraData: bgraData,
+            width: width,
+            height: height,
+            hotX: hotX,
+            hotY: hotY,
+            desktopScaleFactor: scaleFactor
+        ) {
+            applyRemoteCursorState(.custom(cursor))
+        } else {
+            applyRemoteCursorState(.defaultArrow)
+        }
+    }
+
+    private func applyRemoteCursorState(_ state: RemoteCursorState) {
+        desktopView?.updateRemoteCursor(state)
+        onRailCursorUpdated?(state)
+    }
+
+    private static func sanitizedDriveShareName(for path: String) -> String {
+        let raw = URL(fileURLWithPath: path).lastPathComponent
+        let asciiAllowed = raw.unicodeScalars.filter { scalar in
+            (scalar.value >= 48 && scalar.value <= 57) ||
+                (scalar.value >= 65 && scalar.value <= 90) ||
+                (scalar.value >= 97 && scalar.value <= 122) ||
+                scalar == "_" || scalar == "-"
+        }
+        let result = String(String.UnicodeScalarView(asciiAllowed)).prefix(24)
+        return result.isEmpty ? "Mac" : String(result)
+    }
+}

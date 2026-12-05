@@ -1,0 +1,20 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Xcode & Build
+DerivedData/
+build/
+*.dmg
+*.app
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+WinInMac.xcodeproj/
+
+# Impeccable runtime artifacts
+.impeccable/review/
+.impeccable/mocks/
+.impeccable/questions/
+.impeccable/config.local.json
