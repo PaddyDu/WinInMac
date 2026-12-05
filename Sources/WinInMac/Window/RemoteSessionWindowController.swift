@@ -338,8 +338,9 @@ public final class SessionWindowManager: ObservableObject {
         changeCancellables[profileID] = controller.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                if self?.focusedProfileID == profileID {
-                    self?.objectWillChange.send()
+                guard let self else { return }
+                if self.focusedProfileID == profileID || self.focusedRailCoordinator?.sessionController === controller {
+                    self.objectWillChange.send()
                 }
             }
     }
@@ -363,8 +364,8 @@ public final class SessionWindowManager: ObservableObject {
         activeRailCoordinators[profileID]?.closeAll()
     }
 
-    public func closeWindow(for profileID: UUID) {
-        activeControllers[profileID]?.forceCloseAndDisconnect()
+    public func closeWindow(for profileID: UUID, captureThumbnail: Bool = true) {
+        activeControllers[profileID]?.forceCloseAndDisconnect(captureThumbnail: captureThumbnail)
         activeRailCoordinators[profileID]?.closeAll()
     }
 
@@ -515,8 +516,16 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
         }
     }
 
-    public func forceCloseAndDisconnect(onTeardownComplete: (@MainActor @Sendable () -> Void)? = nil) {
-        persistWindowFrameNow()
+    public func forceCloseAndDisconnect(
+        captureThumbnail: Bool = true,
+        onTeardownComplete: (@MainActor @Sendable () -> Void)? = nil
+    ) {
+        if captureThumbnail {
+            persistWindowFrameNow()
+        } else {
+            frameSaveWorkItem?.cancel()
+            frameSaveWorkItem = nil
+        }
         if let window {
             for sheet in window.sheets {
                 window.endSheet(sheet)
@@ -531,7 +540,10 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
         }
         hasNotifiedClosed = true
         onWindowClosed(sessionController.profile.id)
-        sessionController.disconnectUserInitiated(onTeardownComplete: onTeardownComplete)
+        sessionController.disconnectUserInitiated(
+            captureThumbnail: captureThumbnail,
+            onTeardownComplete: onTeardownComplete
+        )
     }
 
     public func startInitialConnection(password: String) {

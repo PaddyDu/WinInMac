@@ -182,4 +182,46 @@ final class ShortcutTranslatorTests: XCTestCase {
             ])
         )
     }
+
+    func testKeyUpReleasesPressedKeyEvenIfCommandIsHeld() {
+        let translator = ShortcutTranslator()
+        let down = translator.handleKeyDown(
+            keyCode: UInt16(kVK_ANSI_W),
+            modifiers: [],
+            shortcutMappingEnabled: true
+        )
+        XCTAssertEqual(down, .handled([RDPKeyEvent(scancode: RDPScancode(code: 0x11), isDown: true)]))
+
+        // User presses Cmd while still holding W, then releases W
+        let up = translator.handleKeyUp(keyCode: UInt16(kVK_ANSI_W), modifiers: [.command])
+        XCTAssertEqual(up, .handled([RDPKeyEvent(scancode: RDPScancode(code: 0x11), isDown: false)]))
+        XCTAssertTrue(translator.pressedScancodes.isEmpty)
+    }
+
+    func testExternalShiftReleaseDuringCommandFlagsChangedIsReconciled() {
+        let translator = ShortcutTranslator()
+        _ = translator.handleFlagsChanged(keyCode: UInt16(kVK_Shift), modifiers: [.shift])
+        XCTAssertTrue(translator.pressedScancodes.contains(.lShift))
+
+        let events = translator.handleFlagsChanged(keyCode: UInt16(kVK_Command), modifiers: [.command])
+        XCTAssertEqual(events, [RDPKeyEvent(scancode: .lShift, isDown: false)])
+        XCTAssertFalse(translator.pressedScancodes.contains(.lShift))
+    }
+
+    func testStaleHeldShiftIsReleasedOnKeyDownWhenModifiersEmpty() {
+        let translator = ShortcutTranslator()
+        _ = translator.handleFlagsChanged(keyCode: UInt16(kVK_Shift), modifiers: [.shift])
+        XCTAssertTrue(translator.pressedScancodes.contains(.lShift))
+
+        let action = translator.handleKeyDown(
+            keyCode: UInt16(kVK_ANSI_A),
+            modifiers: [],
+            shortcutMappingEnabled: true
+        )
+        XCTAssertEqual(action, .handled([
+            RDPKeyEvent(scancode: .lShift, isDown: false),
+            RDPKeyEvent(scancode: RDPScancode(code: 0x1E), isDown: true)
+        ]))
+        XCTAssertFalse(translator.pressedScancodes.contains(.lShift))
+    }
 }

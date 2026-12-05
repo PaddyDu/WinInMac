@@ -31,6 +31,11 @@ public final class ConnectionStore: ObservableObject {
             profiles = try decoder.decode([ConnectionProfile].self, from: data)
         } catch {
             AppLogger.session.error("Failed to load connection profiles: \(error.localizedDescription, privacy: .public)")
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                let backupURL = fileURL.deletingLastPathComponent()
+                    .appendingPathComponent("connections.json.corrupt-\(Int(Date().timeIntervalSince1970))")
+                try? FileManager.default.copyItem(at: fileURL, to: backupURL)
+            }
             profiles = []
             lastError = "读取连接列表失败：\(error.localizedDescription)"
         }

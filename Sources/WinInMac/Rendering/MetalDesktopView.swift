@@ -43,6 +43,37 @@ private final class SessionHolder: @unchecked Sendable {
     }
 }
 
+private final class DesktopStagingBufferPool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var idleBuffers: [MTLBuffer] = []
+
+    func acquire(device: MTLDevice, minBytes: Int) -> MTLBuffer? {
+        lock.lock()
+        var chosenIndex: Int?
+        for i in idleBuffers.indices where idleBuffers[i].length >= minBytes {
+            chosenIndex = i
+            break
+        }
+        let reused = chosenIndex.map { idleBuffers.remove(at: $0) }
+        if reused == nil && idleBuffers.count >= 3 {
+            idleBuffers.removeFirst()
+        }
+        lock.unlock()
+        if let reused {
+            return reused
+        }
+        return device.makeBuffer(length: minBytes, options: .storageModeShared)
+    }
+
+    func release(_ buffer: MTLBuffer) {
+        lock.lock()
+        if idleBuffers.count < 3 {
+            idleBuffers.append(buffer)
+        }
+        lock.unlock()
+    }
+}
+
 public final class MetalDesktopView: MTKView, MTKViewDelegate {
     public weak var inputDelegate: MetalDesktopViewDelegate?
     public var shortcutMappingEnabled: Bool = true
@@ -53,6 +84,7 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
     private var texture: MTLTexture?
 
     private nonisolated let sessionHolder = SessionHolder()
+    private nonisolated let stagingPool = DesktopStagingBufferPool()
 
     private var currentRemoteSize: CGSize = .zero
     private var scrollAccumulatorY: CGFloat = 0
@@ -204,14 +236,26 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
     }
 
     public func draw(in view: MTKView) {
-        uploadPendingTextureIfNeeded()
+        guard let commandQueue, let pipelineState else { return }
 
-        guard let drawable = currentDrawable,
+        let hasValidSize = drawableSize.width > 0 && drawableSize.height > 0
+        guard hasValidSize,
+              let drawable = currentDrawable,
               let descriptor = currentRenderPassDescriptor,
-              let commandQueue,
-              let pipelineState,
-              let commandBuffer = commandQueue.makeCommandBuffer(),
-              let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
+              let commandBuffer = commandQueue.makeCommandBuffer() else {
+            let uploaded = uploadPendingTextureIfNeeded(into: nil)
+            if uploaded && hasValidSize && window?.isVisible == true && window?.isMiniaturized == false {
+                DispatchQueue.main.async { [weak self] in
+                    self?.needsDisplay = true
+                }
+            }
+            return
+        }
+
+        _ = uploadPendingTextureIfNeeded(into: commandBuffer)
+
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
+            commandBuffer.commit()
             return
         }
 
@@ -238,23 +282,30 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
         commandBuffer.commit()
     }
 
-    private func uploadPendingTextureIfNeeded() {
+    @discardableResult
+    private func uploadPendingTextureIfNeeded(into commandBuffer: MTLCommandBuffer?) -> Bool {
         guard let session = sessionHolder.get(), let device else {
-            return
+            return false
         }
 
         final class UploadContext {
             let device: MTLDevice
+            let stagingPool: DesktopStagingBufferPool
             var texture: MTLTexture?
             var remoteSize: CGSize = .zero
+            var stagingBuffer: MTLBuffer?
+            var destOrigin = MTLOrigin(x: 0, y: 0, z: 0)
+            var copySize = MTLSize(width: 0, height: 0, depth: 1)
+            var sourceBytesPerRow = 0
 
-            init(device: MTLDevice, texture: MTLTexture?) {
+            init(device: MTLDevice, stagingPool: DesktopStagingBufferPool, texture: MTLTexture?) {
                 self.device = device
+                self.stagingPool = stagingPool
                 self.texture = texture
             }
         }
 
-        let ctx = UploadContext(device: device, texture: texture)
+        let ctx = UploadContext(device: device, stagingPool: stagingPool, texture: texture)
         let rawCtx = Unmanaged.passUnretained(ctx).toOpaque()
 
         let updated = wim_rdp_consume_dirty_framebuffer(session, { rawPtr, pixels, w, h, stride, dx, dy, dw, dh, fullRefresh in
@@ -263,8 +314,9 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
             let width = Int(w)
             let height = Int(h)
             let rowBytes = Int(stride)
-            var didRecreate = false
+            guard rowBytes >= width * 4, width <= 16384, height <= 16384 else { return }
 
+            var didRecreate = false
             if upload.texture == nil || upload.texture?.width != width || upload.texture?.height != height {
                 let desc = MTLTextureDescriptor.texture2DDescriptor(
                     pixelFormat: .bgra8Unorm,
@@ -273,48 +325,96 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
                     mipmapped: false
                 )
                 desc.usage = [.shaderRead]
-                desc.storageMode = .shared
+                desc.storageMode = .private
                 upload.texture = upload.device.makeTexture(descriptor: desc)
                 didRecreate = true
             }
 
-            guard let tex = upload.texture else { return }
+            guard upload.texture != nil else { return }
             upload.remoteSize = CGSize(width: width, height: height)
 
+            let copyX: Int
+            let copyY: Int
+            let copyW: Int
+            let copyH: Int
             if didRecreate || fullRefresh {
-                tex.replace(
-                    region: MTLRegionMake2D(0, 0, width, height),
-                    mipmapLevel: 0,
-                    withBytes: pixels,
-                    bytesPerRow: rowBytes
-                )
+                copyX = 0
+                copyY = 0
+                copyW = width
+                copyH = height
             } else if dw > 0 && dh > 0 {
                 let dirtyX = Int(dx)
                 let dirtyY = Int(dy)
                 let dirtyW = Int(dw)
                 let dirtyH = Int(dh)
-                guard rowBytes >= width * 4,
-                      dirtyX >= 0, dirtyY >= 0,
+                guard dirtyX >= 0, dirtyY >= 0,
                       dirtyX + dirtyW <= width,
                       dirtyY + dirtyH <= height else {
                     return
                 }
-                let offset = dirtyY * rowBytes + dirtyX * 4
-                tex.replace(
-                    region: MTLRegionMake2D(dirtyX, dirtyY, dirtyW, dirtyH),
-                    mipmapLevel: 0,
-                    withBytes: pixels.advanced(by: offset),
-                    bytesPerRow: rowBytes
-                )
+                copyX = dirtyX
+                copyY = dirtyY
+                copyW = dirtyW
+                copyH = dirtyH
+            } else {
+                return
             }
+
+            let packedBytesPerRow = copyW * 4
+            let neededBytes = packedBytesPerRow * copyH
+            guard neededBytes > 0,
+                  let staging = upload.stagingPool.acquire(device: upload.device, minBytes: neededBytes) else {
+                return
+            }
+            let dstBase = staging.contents()
+            for row in 0..<copyH {
+                let srcPtr = pixels.advanced(by: (copyY + row) * rowBytes + copyX * 4)
+                let dstPtr = dstBase.advanced(by: row * packedBytesPerRow)
+                memcpy(dstPtr, srcPtr, packedBytesPerRow)
+            }
+            upload.stagingBuffer = staging
+            upload.destOrigin = MTLOrigin(x: copyX, y: copyY, z: 0)
+            upload.copySize = MTLSize(width: copyW, height: copyH, depth: 1)
+            upload.sourceBytesPerRow = packedBytesPerRow
         }, rawCtx)
 
         if updated {
-            texture = ctx.texture
-            if ctx.remoteSize.width > 0 && ctx.remoteSize.height > 0 {
-                currentRemoteSize = ctx.remoteSize
+            let isStandaloneCommandBuffer = (commandBuffer == nil)
+            if let staging = ctx.stagingBuffer,
+               let tex = ctx.texture,
+               ctx.copySize.width > 0,
+               ctx.copySize.height > 0,
+               let targetCmdBuffer = commandBuffer ?? commandQueue?.makeCommandBuffer(),
+               let blit = targetCmdBuffer.makeBlitCommandEncoder() {
+                blit.copy(
+                    from: staging,
+                    sourceOffset: 0,
+                    sourceBytesPerRow: ctx.sourceBytesPerRow,
+                    sourceBytesPerImage: ctx.sourceBytesPerRow * ctx.copySize.height,
+                    sourceSize: ctx.copySize,
+                    to: tex,
+                    destinationSlice: 0,
+                    destinationLevel: 0,
+                    destinationOrigin: ctx.destOrigin
+                )
+                blit.endEncoding()
+                let pool = stagingPool
+                targetCmdBuffer.addCompletedHandler { _ in
+                    pool.release(staging)
+                }
+                if isStandaloneCommandBuffer {
+                    targetCmdBuffer.commit()
+                }
+                texture = tex
+                if ctx.remoteSize.width > 0 && ctx.remoteSize.height > 0 {
+                    currentRemoteSize = ctx.remoteSize
+                }
+                return true
+            } else if let staging = ctx.stagingBuffer {
+                stagingPool.release(staging)
             }
         }
+        return false
     }
 
     // MARK: - Keyboard Handling
@@ -437,13 +537,16 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
     }
 
     public override func magnify(with event: NSEvent) {
-        let coords = mappedWheelCoordinates(for: event)
+        guard let coords = mappedWheelCoordinates(for: event),
+              event.magnification.isFinite else { return }
         magnifyAccumulator += event.magnification
         let threshold: CGFloat = 0.08
+        let maxStepsPerEvent = 6
         let ctrlHeld = shortcutTranslator.pressedScancodes.contains(.lCtrl) ||
             shortcutTranslator.pressedScancodes.contains(.rCtrl)
 
-        while abs(magnifyAccumulator) >= threshold {
+        var emitted = 0
+        while abs(magnifyAccumulator) >= threshold, emitted < maxStepsPerEvent {
             let zoomIn = magnifyAccumulator > 0
             magnifyAccumulator -= (zoomIn ? threshold : -threshold)
             if !ctrlHeld {
@@ -453,6 +556,10 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
             if !ctrlHeld {
                 inputDelegate?.desktopView(self, sendScancodeEvents: [RDPKeyEvent(scancode: .lCtrl, isDown: false)])
             }
+            emitted += 1
+        }
+        if emitted == maxStepsPerEvent && abs(magnifyAccumulator) >= threshold {
+            magnifyAccumulator = magnifyAccumulator > 0 ? threshold * 0.5 : -threshold * 0.5
         }
 
         if event.phase == .ended || event.phase == .cancelled {
@@ -461,7 +568,9 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
     }
 
     public override func scrollWheel(with event: NSEvent) {
-        let coords = mappedWheelCoordinates(for: event)
+        guard let coords = mappedWheelCoordinates(for: event),
+              event.scrollingDeltaX.isFinite,
+              event.scrollingDeltaY.isFinite else { return }
         if event.hasPreciseScrollingDeltas {
             let stepThreshold: CGFloat = 6.0
             let wheelStep = 40
@@ -505,9 +614,9 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
         }
     }
 
-    private func mappedWheelCoordinates(for event: NSEvent) -> (x: UInt16, y: UInt16) {
+    private func mappedWheelCoordinates(for event: NSEvent) -> (x: UInt16, y: UInt16)? {
         guard currentRemoteSize.width > 0, currentRemoteSize.height > 0 else {
-            return (0, 0)
+            return nil
         }
         let localPoint = convert(event.locationInWindow, from: nil)
         guard let mapped = CoordinateMapper.mapPoint(
@@ -516,7 +625,7 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
             remoteSize: currentRemoteSize,
             isFlipped: isFlipped
         ) else {
-            return (0, 0)
+            return nil
         }
         return (UInt16(clamping: mapped.x), UInt16(clamping: mapped.y))
     }
@@ -535,12 +644,15 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
 
     // MARK: - Finder Drag & Drop
 
-    public override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        let canRead = sender.draggingPasteboard.canReadObject(
+    private func canAcceptFileDrag(_ sender: any NSDraggingInfo) -> Bool {
+        sender.draggingPasteboard.canReadObject(
             forClasses: [NSURL.self],
             options: [.urlReadingFileURLsOnly: true]
         )
-        guard canRead else { return [] }
+    }
+
+    public override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        guard canAcceptFileDrag(sender) else { return [] }
         wantsLayer = true
         layer?.borderWidth = 3
         layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
@@ -548,7 +660,7 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
     }
 
     public override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        return .copy
+        canAcceptFileDrag(sender) ? .copy : []
     }
 
     public override func draggingExited(_ sender: (any NSDraggingInfo)?) {

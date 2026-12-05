@@ -17,6 +17,7 @@ public enum ClipboardTextCodec {
 
     /// Encodes text for Windows CF_UNICODETEXT only if the encoded payload fits within maxClipboardByteLength.
     public static func encodeForWindowsIfWithinLimit(_ text: String) -> Data? {
+        guard text.utf16.count <= (maxClipboardByteLength - 2) / 2 else { return nil }
         let encoded = encodeForWindows(text)
         guard encoded.count <= maxClipboardByteLength else { return nil }
         return encoded

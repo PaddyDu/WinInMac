@@ -129,7 +129,7 @@ public enum ClipboardFileHelper {
             }
 
             let rootName = url.lastPathComponent
-            guard !rootName.isEmpty, rootName != ".", rootName != ".." else { continue }
+            guard !rootName.isEmpty, rootName != ".", rootName != "..", rootName != "/" else { continue }
 
             let isDir = values.isDirectory ?? false
             guard isDir || values.isRegularFile == true else { continue }

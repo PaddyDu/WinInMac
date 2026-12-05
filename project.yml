@@ -31,13 +31,14 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.wininmac.app
         PRODUCT_NAME: WinInMac
-        MARKETING_VERSION: "0.1.2"
-        CURRENT_PROJECT_VERSION: "3"
+        MARKETING_VERSION: "0.1.3"
+        CURRENT_PROJECT_VERSION: "4"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: WinInMac
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
         INFOPLIST_KEY_NSHighResolutionCapable: YES
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "WinInMac 需要访问本地网络以连接局域网内的 Windows 远程桌面主机。"
         INFOPLIST_KEY_NSPrincipalClass: NSApplication
         HEADER_SEARCH_PATHS:
           - "$(SRCROOT)/Sources/RDPBridge/include"

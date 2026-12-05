@@ -72,9 +72,12 @@ resolve_dep_path() {
 
 resolve_and_copy_deps() {
   local target="$1"
-  local deps
-  deps=$(otool -L "$target" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/|/usr/lib/)' || true)
-  for dep in $deps; do
+  local dep
+  while IFS= read -r dep; do
+    [[ -z "$dep" ]] && continue
+    case "$dep" in
+      /System/*|/usr/lib/*) continue ;;
+    esac
     local base
     base="$(basename "$dep")"
     local dest="$FRAMEWORKS_DIR/$base"
@@ -86,23 +89,26 @@ resolve_and_copy_deps() {
       install_name_tool -id "@rpath/$base" "$dest"
       resolve_and_copy_deps "$dest"
     fi
-  done
+  done < <(otool -L "$target" | tail -n +2 | sed -E 's/^[[:space:]]+//; s/ \(compatibility version.*$//')
 }
 
 resolve_and_copy_deps "$BIN_PATH"
 
 rewrite_refs() {
   local target="$1"
-  local deps
-  deps=$(otool -L "$target" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/|/usr/lib/)' || true)
-  for dep in $deps; do
+  local dep
+  while IFS= read -r dep; do
+    [[ -z "$dep" ]] && continue
+    case "$dep" in
+      /System/*|/usr/lib/*) continue ;;
+    esac
     local base
     base="$(basename "$dep")"
     local desired="@rpath/$base"
     if [[ "$dep" != "$desired" ]]; then
       install_name_tool -change "$dep" "$desired" "$target"
     fi
-  done
+  done < <(otool -L "$target" | tail -n +2 | sed -E 's/^[[:space:]]+//; s/ \(compatibility version.*$//')
 }
 
 rewrite_refs "$BIN_PATH"
@@ -117,8 +123,13 @@ for lib in "$FRAMEWORKS_DIR"/*.dylib; do
   install_name_tool -delete_rpath "/opt/homebrew/opt/freerdp/lib" "$lib" 2>/dev/null || true
 done
 
-echo "==> Ad-hoc code signing bundled app..."
-codesign --force --deep --sign - "$APP_OUT"
+echo "==> Ad-hoc code signing bundled app (inside-out)..."
+for lib in "$FRAMEWORKS_DIR"/*.dylib; do
+  [[ -e "$lib" ]] || continue
+  codesign --force --sign - "$lib"
+done
+codesign --force --sign - -i io.github.wininmac.app-proxy "$PROXY_PATH"
+codesign --force --sign - "$APP_OUT"
 codesign --verify --deep --strict "$APP_OUT"
 
 echo "==> Running release compatibility audit..."
@@ -144,7 +155,8 @@ for target in "${TARGETS[@]}"; do
     exit 1
   fi
 
-  if otool -L "$target" | tail -n +2 | awk '{print $1}' | grep -qE "(/opt/homebrew/|/usr/local/|$ROOT_DIR)"; then
+  if otool -L "$target" | tail -n +2 | sed -E 's/^[[:space:]]+//; s/ \(compatibility version.*$//' | grep -qE '(/opt/homebrew/|/usr/local/)' || \
+     otool -L "$target" | tail -n +2 | sed -E 's/^[[:space:]]+//; s/ \(compatibility version.*$//' | grep -qF "$ROOT_DIR"; then
     echo "Error: $name contains forbidden library reference:" >&2
     otool -L "$target" >&2
     exit 1
@@ -166,15 +178,16 @@ for target in "${TARGETS[@]}"; do
         exit 1
         ;;
     esac
-  done < <(otool -L "$target" | tail -n +2 | awk '{print $1}')
+  done < <(otool -L "$target" | tail -n +2 | sed -E 's/^[[:space:]]+//; s/ \(compatibility version.*$//')
 
-  if otool -l "$target" | grep -A2 'cmd LC_RPATH' | grep -qE "(/opt/homebrew/|/usr/local/|$ROOT_DIR)"; then
+  if otool -l "$target" | grep -A2 'cmd LC_RPATH' | grep -qE '(/opt/homebrew/|/usr/local/)' || \
+     otool -l "$target" | grep -A2 'cmd LC_RPATH' | grep -qF "$ROOT_DIR"; then
     echo "Error: $name retains build-time LC_RPATH:" >&2
     otool -l "$target" | grep -A2 'cmd LC_RPATH' >&2
     exit 1
   fi
 
-  if nm -u -m "$target" | grep -qE '\b_(pipe2|dup3)\b'; then
+  if nm -u -m "$target" | grep -E '\b_(pipe2|dup3)\b' >/dev/null; then
     echo "Error: $name references forbidden macOS 27+ symbol (_pipe2/_dup3)" >&2
     exit 1
   fi

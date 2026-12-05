@@ -140,6 +140,46 @@ final class RailWindowModelTests: XCTestCase {
         XCTAssertTrue(profile.savedRemoteApps.isEmpty)
         XCTAssertEqual(profile.name, "云办公")
     }
+
+    func testHiddenWindowWithoutShowFieldIsNotVisibleOnMac() {
+        var model = RailWindowModel(windowId: 505)
+        model.apply(
+            RailWindowUpdatePayload(
+                windowId: 505,
+                fieldFlags: RailWindowFieldFlags.style | RailWindowFieldFlags.wndOffset | RailWindowFieldFlags.wndSize | RailWindowFieldFlags.title,
+                style: RailWindowFieldFlags.wsCaption, // wsVisible == 0, no FIELD_SHOW
+                title: "Hidden Helper",
+                windowOffsetX: 100,
+                windowOffsetY: 100,
+                windowWidth: 400,
+                windowHeight: 300,
+                isNew: true
+            )
+        )
+        XCTAssertFalse(model.isVisibleOnMac)
+        XCTAssertFalse(model.isDockEligibleAppWindow)
+    }
+
+    func testMinimizedTopLevelAppWindowRemainsDockEligible() {
+        var model = RailWindowModel(windowId: 606)
+        model.apply(
+            RailWindowUpdatePayload(
+                windowId: 606,
+                fieldFlags: RailWindowFieldFlags.style | RailWindowFieldFlags.show | RailWindowFieldFlags.wndOffset | RailWindowFieldFlags.wndSize | RailWindowFieldFlags.title,
+                style: RailWindowFieldFlags.wsVisible | RailWindowFieldFlags.wsCaption | RailWindowFieldFlags.wsMinimize,
+                showState: RailWindowFieldFlags.showMinimized,
+                title: "记事本",
+                windowOffsetX: -32000,
+                windowOffsetY: -32000,
+                windowWidth: 160,
+                windowHeight: 28,
+                isNew: true
+            )
+        )
+        XCTAssertTrue(model.isMinimized)
+        XCTAssertFalse(model.isVisibleOnMac)
+        XCTAssertTrue(model.isDockEligibleAppWindow)
+    }
 }
 
 private extension RailWindowFieldFlags {

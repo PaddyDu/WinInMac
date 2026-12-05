@@ -160,4 +160,47 @@ final class ReconnectStateMachineTests: XCTestCase {
             XCTFail("Expected cannotRecover state")
         }
     }
+
+    func testLateSessionIdVerificationUpdatesReconnectNoticeHonestly() {
+        let sm = ReconnectStateMachine()
+        sm.startConnect()
+        sm.didConnect(sessionId: nil, wasReconnectAttempt: false, usedReconnectCookie: false)
+        sm.didReceiveSessionId(42)
+        XCTAssertEqual(sm.lastConnectedSessionId, 42)
+
+        // Reconnect arrives before SaveSessionInfo delivers the new sessionId
+        sm.didConnect(sessionId: nil, wasReconnectAttempt: true, usedReconnectCookie: true)
+        XCTAssertEqual(sm.state, .connected(displayMode: .native, notice: .restoredOriginalSession))
+
+        // Windows delivers a different sessionId => honest warning
+        sm.didReceiveSessionId(99)
+        XCTAssertEqual(sm.state, .connected(displayMode: .native, notice: .connectedNewSessionWarning))
+        XCTAssertEqual(sm.lastConnectedSessionId, 99)
+
+        // Next reconnect delivers same sessionId => restored notice
+        sm.didConnect(sessionId: nil, wasReconnectAttempt: true, usedReconnectCookie: false)
+        sm.didReceiveSessionId(99)
+        XCTAssertEqual(sm.state, .connected(displayMode: .native, notice: .restoredOriginalSession))
+    }
+
+    func testEarlySessionIdWhileReconnectingDoesNotClobberLastConnectedSessionId() {
+        let sm = ReconnectStateMachine()
+        sm.startConnect()
+        sm.didConnect(sessionId: 42, wasReconnectAttempt: false, usedReconnectCookie: false)
+        _ = sm.didDisconnect(
+            userInitiated: false,
+            isRemoteLogoff: false,
+            isAuthFailure: false,
+            isCertRejected: false,
+            errorMessage: "timeout"
+        )
+        XCTAssertTrue(sm.state.isReconnecting)
+
+        sm.didReceiveSessionId(99)
+        XCTAssertEqual(sm.lastConnectedSessionId, 42)
+
+        sm.didConnect(sessionId: 99, wasReconnectAttempt: true, usedReconnectCookie: true)
+        XCTAssertEqual(sm.state, .connected(displayMode: .native, notice: .connectedNewSessionWarning))
+        XCTAssertEqual(sm.lastConnectedSessionId, 99)
+    }
 }

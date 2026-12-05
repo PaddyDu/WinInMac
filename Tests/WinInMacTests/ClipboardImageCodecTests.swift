@@ -132,6 +132,11 @@ final class ClipboardImageCodecTests: XCTestCase {
         XCTAssertEqual(bmp[1], 0x4D) // 'M'
         XCTAssertEqual(readUInt32LE(bmp, offset: 2), UInt32(14 + bitfieldsDIB.count))
         XCTAssertEqual(readUInt32LE(bmp, offset: 10), 14 + 40 + 12)
+
+        let prefixed = Data(repeating: 0xAA, count: 10) + bitfieldsDIB
+        let slice = prefixed.dropFirst(10)
+        let bmpFromSlice = try XCTUnwrap(ClipboardImageCodec.wrapDIBAsBMP(slice))
+        XCTAssertEqual(bmpFromSlice, bmp)
     }
 
     private func readUInt16LE(_ data: Data, offset: Int) -> UInt16 {

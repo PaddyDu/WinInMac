@@ -93,22 +93,42 @@ public final class ShortcutTranslator {
             return .ignored
         }
 
+        var events: [RDPKeyEvent] = []
+        let syncChecks: [(NSEvent.ModifierFlags, RDPScancode, RDPScancode)] = [
+            (.shift, .lShift, .rShift),
+            (.control, .lCtrl, .rCtrl),
+            (.option, .lAlt, .rAlt)
+        ]
+        for (flag, leftScan, rightScan) in syncChecks {
+            if modifiers.contains(flag) {
+                if !pressedScancodes.contains(leftScan) &&
+                    !pressedScancodes.contains(rightScan) {
+                    pressedScancodes.insert(leftScan)
+                    events.append(RDPKeyEvent(scancode: leftScan, isDown: true))
+                }
+            } else {
+                if pressedScancodes.remove(leftScan) != nil {
+                    events.append(RDPKeyEvent(scancode: leftScan, isDown: false))
+                }
+                if pressedScancodes.remove(rightScan) != nil {
+                    events.append(RDPKeyEvent(scancode: rightScan, isDown: false))
+                }
+            }
+        }
+        activeModifierFlags = modifiers
         pressedScancodes.insert(scancode)
-        return .handled([RDPKeyEvent(scancode: scancode, isDown: true)])
+        events.append(RDPKeyEvent(scancode: scancode, isDown: true))
+        return .handled(events)
     }
 
     public func handleKeyUp(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> KeyAction {
+        if let scancode = ScancodeMapper.scancode(forMacKeyCode: keyCode),
+           pressedScancodes.remove(scancode) != nil {
+            return .handled([RDPKeyEvent(scancode: scancode, isDown: false)])
+        }
+
         if isSystemShortcut(keyCode: keyCode, modifiers: modifiers) {
             return .passToMacOS
-        }
-
-        guard let scancode = ScancodeMapper.scancode(forMacKeyCode: keyCode) else {
-            return .ignored
-        }
-
-        if pressedScancodes.contains(scancode) {
-            pressedScancodes.remove(scancode)
-            return .handled([RDPKeyEvent(scancode: scancode, isDown: false)])
         }
 
         // If a Command shortcut was synthesized atomically on keyDown, nothing was left down.
@@ -118,12 +138,8 @@ public final class ShortcutTranslator {
     public func handleFlagsChanged(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> [RDPKeyEvent] {
         var events: [RDPKeyEvent] = []
 
-        // Never map bare Command press/release to Windows Key (avoids Start menu popup during Cmd+Tab / Cmd+C).
-        if Int(keyCode) == kVK_Command || Int(keyCode) == kVK_RightCommand {
-            activeModifierFlags = modifiers
-            return []
-        }
-
+        // Never map bare Command press/release to Windows Key (avoids Start menu popup during Cmd+Tab / Cmd+C),
+        // but still reconcile other modifier flags below in case any were released externally.
         let checks: [(NSEvent.ModifierFlags, Int, Int?, RDPScancode, RDPScancode)] = [
             (.shift, kVK_Shift, kVK_RightShift, .lShift, .rShift),
             (.control, kVK_Control, kVK_RightControl, .lCtrl, .rCtrl),
@@ -136,10 +152,15 @@ public final class ShortcutTranslator {
 
             if Int(keyCode) == leftCode || Int(keyCode) == rightCode {
                 let targetScan = (Int(keyCode) == rightCode) ? rightScan : leftScan
+                let otherScan = (Int(keyCode) == rightCode) ? leftScan : rightScan
                 if isDown {
                     if !pressedScancodes.contains(targetScan) {
                         pressedScancodes.insert(targetScan)
                         events.append(RDPKeyEvent(scancode: targetScan, isDown: true))
+                    } else if pressedScancodes.contains(otherScan) {
+                        // One side of a dual-held modifier was released while the opposite side stayed down.
+                        pressedScancodes.remove(targetScan)
+                        events.append(RDPKeyEvent(scancode: targetScan, isDown: false))
                     }
                 } else {
                     if pressedScancodes.remove(leftScan) != nil {
@@ -150,7 +171,7 @@ public final class ShortcutTranslator {
                     }
                 }
             } else if wasDown != isDown {
-                // Flag changed externally (e.g., returning from focus change)
+                // Flag changed externally (e.g., returning from focus change or coalesced with Command)
                 if !isDown {
                     if pressedScancodes.remove(leftScan) != nil {
                         events.append(RDPKeyEvent(scancode: leftScan, isDown: false))
@@ -158,6 +179,9 @@ public final class ShortcutTranslator {
                     if pressedScancodes.remove(rightScan) != nil {
                         events.append(RDPKeyEvent(scancode: rightScan, isDown: false))
                     }
+                } else if !pressedScancodes.contains(leftScan) && !pressedScancodes.contains(rightScan) {
+                    pressedScancodes.insert(leftScan)
+                    events.append(RDPKeyEvent(scancode: leftScan, isDown: true))
                 }
             }
         }

@@ -160,6 +160,15 @@ public struct ConnectionEditorSheet: View {
             validationError = "请输入主机地址或 IP。"
             return
         }
+        let hasInvalidChars = trimmedHost.unicodeScalars.contains {
+            CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0)
+        } || trimmedHost.contains("/")
+        let colonCount = trimmedHost.filter { $0 == ":" }.count
+        let isSingleColonHostPort = colonCount == 1
+        if hasInvalidChars || isSingleColonHostPort {
+            validationError = "主机地址格式无效：请勿包含空格、协议前缀或端口号（端口请在下方单独填写）。"
+            return
+        }
         guard let port = Int(portText.trimmingCharacters(in: .whitespacesAndNewlines)),
               (1...65535).contains(port) else {
             validationError = "端口需在 1 到 65535 之间。"

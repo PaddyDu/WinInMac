@@ -37,7 +37,7 @@ if [[ "$CLEAN" -eq 1 ]]; then
 fi
 
 # Bump CONFIG_REV whenever build flags or enabled features change.
-CONFIG_REV="r1-videotoolbox-macaudio-no-ffmpeg"
+CONFIG_REV="r4-videotoolbox-macaudio-no-ffmpeg-internal-md4-rc4-sysssl"
 EXPECTED_STAMP="openssl=${OPENSSL_VERSION};freerdp=${FREERDP_VERSION};arch=${ARCH};minos=${DEPLOYMENT_TARGET};cfg=${CONFIG_REV}"
 
 if [[ -f "$STAMP_FILE" ]] && [[ "$(cat "$STAMP_FILE")" == "$EXPECTED_STAMP" ]]; then
@@ -117,13 +117,15 @@ OPENSSL_SRC="$WORK_DIR/openssl-${OPENSSL_VERSION}"
     no-tests \
     no-docs \
     no-apps \
+    no-module \
+    no-engine \
     --prefix="$PREFIX" \
-    --openssldir="$PREFIX/etc/ssl" \
+    --openssldir=/etc/ssl \
     --libdir=lib \
     CFLAGS="-mmacosx-version-min=${DEPLOYMENT_TARGET} -isysroot ${SDKROOT} -Werror=unguarded-availability-new" \
     LDFLAGS="-mmacosx-version-min=${DEPLOYMENT_TARGET} -isysroot ${SDKROOT} -Wl,-no_weak_imports"
-  make -j"$JOBS"
-  make install_sw
+  make -j"$JOBS" ENGINESDIR=/etc/ssl/engines-3 MODULESDIR=/etc/ssl/ossl-modules
+  make install_dev ENGINESDIR=/etc/ssl/engines-3 MODULESDIR=/etc/ssl/ossl-modules
 )
 
 echo "==> Building FreeRDP ${FREERDP_VERSION} (${ARCH}, macOS ${DEPLOYMENT_TARGET}+)..."
@@ -153,6 +155,8 @@ cmake -S "$FREERDP_SRC" -B "$FREERDP_BUILD" -G Ninja \
   -DWITH_CLIENT_CHANNELS=ON \
   -DWITH_CHANNELS=ON \
   -DWITH_OPENSSL=ON \
+  -DWITH_INTERNAL_MD4=ON \
+  -DWITH_INTERNAL_RC4=ON \
   -DWITH_ZLIB=ON \
   -DWITH_NEON=ON \
   -DWITH_MACAUDIO=ON \
@@ -217,6 +221,13 @@ if grep -Eq '^[[:space:]]*#define[[:space:]]+WINPR_HAVE_PIPE2\b' "$WINPR_CFG"; t
   exit 1
 fi
 
+for macro in WITH_INTERNAL_MD4 WITH_INTERNAL_RC4; do
+  if ! grep -Eq "^[[:space:]]*#define[[:space:]]+${macro}\b" "$WINPR_CFG"; then
+    echo "Error: expected $macro to be defined in $WINPR_CFG" >&2
+    exit 1
+  fi
+done
+
 for macro in WITH_APPLE_VIDEOTOOLBOX WITH_GFX_H264 WITH_MACAUDIO; do
   if ! grep -Eq "^[[:space:]]*#define[[:space:]]+${macro}\b" "$FREERDP_CFG"; then
     echo "Error: expected $macro to be defined in $FREERDP_CFG" >&2
@@ -243,11 +254,21 @@ for lib in "$PREFIX/lib/"*.dylib; do
     otool -L "$lib" >&2
     exit 1
   fi
-  if nm -u -m "$lib" | grep -qE '\b_(pipe2|dup3)\b'; then
+  if nm -u -m "$lib" | grep -E '\b_(pipe2|dup3)\b' >/dev/null; then
     echo "Error: $lib references forbidden newer-macOS symbol (_pipe2/_dup3)" >&2
     exit 1
   fi
 done
+
+CRYPTO_STRINGS="$(strings "$PREFIX/lib/libcrypto.3.dylib")"
+if ! grep -qF 'OPENSSLDIR: "/etc/ssl"' <<<"$CRYPTO_STRINGS"; then
+  echo "Error: libcrypto.3.dylib does not use /etc/ssl as OPENSSLDIR" >&2
+  exit 1
+fi
+if grep -qF "$ROOT_DIR" <<<"$CRYPTO_STRINGS"; then
+  echo "Error: libcrypto.3.dylib contains hardcoded build host path $ROOT_DIR" >&2
+  exit 1
+fi
 
 echo "$EXPECTED_STAMP" > "$STAMP_FILE"
 echo "==> Dependencies built and verified in $PREFIX"

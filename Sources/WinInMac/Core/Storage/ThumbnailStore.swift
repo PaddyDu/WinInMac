@@ -104,16 +104,16 @@ public final class ThumbnailStore: @unchecked Sendable {
 
     public func loadThumbnail(for profileID: UUID) -> NSImage? {
         lock.lock()
+        defer { lock.unlock() }
         let url = fileURL(for: profileID)
-        lock.unlock()
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         return NSImage(contentsOf: url)
     }
 
     public func deleteThumbnail(for profileID: UUID) {
         lock.lock()
+        defer { lock.unlock() }
         let url = fileURL(for: profileID)
-        lock.unlock()
         try? FileManager.default.removeItem(at: url)
     }
 }

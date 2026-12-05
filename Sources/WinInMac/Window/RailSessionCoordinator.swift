@@ -154,7 +154,7 @@ private final class RailNativeWindowController: NSWindowController, NSWindowDele
 
 @MainActor
 private final class RailMenuBarController: NSObject, NSMenuDelegate {
-    private unowned let coordinator: RailSessionCoordinator
+    private weak var coordinator: RailSessionCoordinator?
     private let menu = NSMenu()
     private var statusItem: NSStatusItem?
 
@@ -175,7 +175,10 @@ private final class RailMenuBarController: NSObject, NSMenuDelegate {
     }
 
     func invalidate() {
+        menu.delegate = nil
+        menu.removeAllItems()
         if let statusItem {
+            statusItem.menu = nil
             NSStatusBar.system.removeStatusItem(statusItem)
             self.statusItem = nil
         }
@@ -183,6 +186,7 @@ private final class RailMenuBarController: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        guard let coordinator else { return }
         let controller = coordinator.sessionController
 
         let statusItem = NSMenuItem(
@@ -311,29 +315,29 @@ private final class RailMenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func handleOpenLauncher() {
-        coordinator.presentLauncherWindow()
+        coordinator?.presentLauncherWindow()
     }
 
     @objc private func handleQuickLaunch(_ sender: NSMenuItem) {
         guard let app = sender.representedObject as? RemoteAppDefinition else { return }
-        coordinator.launchFromMenu(app)
+        coordinator?.launchFromMenu(app)
     }
 
     @objc private func handleFocusRunningWindow(_ sender: NSMenuItem) {
         guard let winId = sender.representedObject as? UInt32 else { return }
-        coordinator.focusSpecificWindow(winId)
+        coordinator?.focusSpecificWindow(winId)
     }
 
     @objc private func handleToggleClipboard() {
-        coordinator.sessionController.toggleClipboard()
+        coordinator?.sessionController.toggleClipboard()
     }
 
     @objc private func handleToggleShortcuts() {
-        coordinator.sessionController.toggleShortcutMapping()
+        coordinator?.sessionController.toggleShortcutMapping()
     }
 
     @objc private func handleRetryConnection() {
-        let controller = coordinator.sessionController
+        guard let controller = coordinator?.sessionController else { return }
         if case .failed = controller.sessionState, controller.lastFailureWasAuth {
             controller.showingPasswordReentry = true
         } else {
@@ -342,15 +346,16 @@ private final class RailMenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func handleOpenControlCenter() {
-        coordinator.openControlCenter()
+        coordinator?.openControlCenter()
     }
 
     @objc private func handleSwitchToDesktop() {
-        SessionWindowManager.shared.switchRailToDesktop(profileID: coordinator.sessionController.profile.id)
+        guard let profileID = coordinator?.sessionController.profile.id else { return }
+        SessionWindowManager.shared.switchRailToDesktop(profileID: profileID)
     }
 
     @objc private func handleDisconnect() {
-        coordinator.closeAll()
+        coordinator?.closeAll()
     }
 }
 
@@ -401,6 +406,7 @@ public final class RailSessionCoordinator {
     private var launchedApps: [String: RemoteAppDefinition] = [:]
     private var lastLaunchedAppKey: String?
     private var pendingAppLaunches: [PendingAppLaunch] = []
+    private var deferredAppsToExecute: [RemoteAppDefinition] = []
     private var windowAppKeys: [UInt32: String] = [:]
     private var windowAppIds: [UInt32: String] = [:]
     private var windowIcons: [UInt32: (image: CGImage, isBig: Bool)] = [:]
@@ -561,13 +567,19 @@ public final class RailSessionCoordinator {
         lastLaunchedAppKey = key
         enqueuePendingLaunch(resolved, rememberInHistory: rememberInHistory)
 
-        if sessionController.sessionState.isConnected {
+        if sessionController.sessionState.isConnected && sessionController.railReady {
             sessionController.executeRemoteApp(resolved)
             if sessionController.railExecError != nil, !pendingAppLaunches.isEmpty {
                 pendingAppLaunches.removeLast()
             }
         } else {
-            sessionController.reconnectNow()
+            deferredAppsToExecute.append(resolved)
+            switch sessionController.sessionState {
+            case .disconnected, .failed, .cannotRecover:
+                sessionController.reconnectNow()
+            default:
+                break
+            }
         }
         focusMostRecentWindow()
     }
@@ -634,6 +646,9 @@ public final class RailSessionCoordinator {
     public func focusApp(appKey: String, specificWindowId: UInt32?) {
         guard !isClosed else { return }
         if let specificWindowId, let wc = windowControllers[specificWindowId], let win = wc.window {
+            if sessionController.railWindows[specificWindowId]?.isMinimized == true {
+                sessionController.restoreRailWindow(specificWindowId)
+            }
             if win.isMiniaturized {
                 win.deminiaturize(nil)
             }
@@ -647,6 +662,11 @@ public final class RailSessionCoordinator {
             .filter { $0.isDockEligibleAppWindow && resolvedAppKey(for: $0) == appKey }
             .map(\.windowId)
         for id in matchingIds {
+            if sessionController.railWindows[id]?.isMinimized == true {
+                sessionController.restoreRailWindow(id)
+                sessionController.activateRailWindow(id, enabled: true)
+                return
+            }
             if let wc = windowControllers[id], let win = wc.window {
                 if win.isMiniaturized {
                     win.deminiaturize(nil)
@@ -671,13 +691,18 @@ public final class RailSessionCoordinator {
     }
 
     public func focusSpecificWindow(_ windowId: UInt32) {
-        guard !isClosed, let wc = windowControllers[windowId], let win = wc.window else { return }
+        guard !isClosed else { return }
         NSApp.activate(ignoringOtherApps: true)
-        if win.isMiniaturized {
-            win.deminiaturize(nil)
+        if sessionController.railWindows[windowId]?.isMinimized == true {
+            sessionController.restoreRailWindow(windowId)
         }
-        win.makeKeyAndOrderFront(nil)
-        win.makeFirstResponder(wc.surfaceView)
+        if let wc = windowControllers[windowId], let win = wc.window {
+            if win.isMiniaturized {
+                win.deminiaturize(nil)
+            }
+            win.makeKeyAndOrderFront(nil)
+            win.makeFirstResponder(wc.surfaceView)
+        }
         sessionController.activateRailWindow(windowId, enabled: true)
     }
 
@@ -716,6 +741,7 @@ public final class RailSessionCoordinator {
         launchedApps.removeAll()
         lastLaunchedAppKey = nil
         pendingAppLaunches.removeAll()
+        deferredAppsToExecute.removeAll()
         windowAppKeys.removeAll()
         windowAppIds.removeAll()
         windowIcons.removeAll()
@@ -797,6 +823,22 @@ public final class RailSessionCoordinator {
                 self?.syncExecErrorWindow(error: error)
             }
             .store(in: &cancellables)
+        sessionController.$railReady
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] ready in
+                guard let self, !self.isClosed, ready else { return }
+                self.flushDeferredApps()
+            }
+            .store(in: &cancellables)
+    }
+
+    private func flushDeferredApps() {
+        guard sessionController.sessionState.isConnected, sessionController.railReady else { return }
+        let queued = deferredAppsToExecute
+        deferredAppsToExecute.removeAll()
+        for app in queued {
+            sessionController.executeRemoteApp(app)
+        }
     }
 
     private func makeModalWindow<Content: View>(
@@ -1070,10 +1112,13 @@ public final class RailSessionCoordinator {
     }
 
     private func shouldPreferIcon(_ candidate: CGImage, isBig: Bool, over existing: (image: CGImage, isBig: Bool)) -> Bool {
+        if candidate === existing.image {
+            return false
+        }
         if isBig != existing.isBig {
             return isBig
         }
-        return candidate.width * candidate.height >= existing.image.width * existing.image.height
+        return candidate.width * candidate.height > existing.image.width * existing.image.height
     }
 
     private func handleRailIconUpdated(windowId: UInt32, image: CGImage, isBig: Bool) {
@@ -1134,14 +1179,28 @@ public final class RailSessionCoordinator {
     }
 
     private func deriveAppKey(fromAppId appId: String) -> String {
+        let exactKey = RemoteAppDefinition.normalizeAppKey(program: appId)
+        if launchedApps[exactKey] != nil {
+            return exactKey
+        }
         let lowerAppId = appId.lowercased()
-        for existingKey in launchedApps.keys {
-            let stem = (existingKey as NSString).deletingPathExtension
-            if !stem.isEmpty && lowerAppId.contains(stem) {
+        let baseName = exactKey
+        let baseStem = baseName.hasSuffix(".exe") ? String(baseName.dropLast(4)) : baseName
+        let sortedKeys = launchedApps.keys.sorted { lhs, rhs in
+            if lhs.count != rhs.count { return lhs.count > rhs.count }
+            return lhs < rhs
+        }
+        for existingKey in sortedKeys {
+            let stem = existingKey.hasSuffix(".exe") ? String(existingKey.dropLast(4)) : existingKey
+            guard !stem.isEmpty else { continue }
+            if baseStem == stem || lowerAppId == stem {
+                return existingKey
+            }
+            if lowerAppId.range(of: "(?:^|[\\\\/_!\\.])\(NSRegularExpression.escapedPattern(for: stem))(?:$|\\.exe|[\\\\/_!])", options: .regularExpression) != nil {
                 return existingKey
             }
         }
-        return RemoteAppDefinition.normalizeAppKey(program: appId)
+        return exactKey
     }
 
     private func resolvedAppKey(for model: RailWindowModel) -> String {
@@ -1219,19 +1278,18 @@ public final class RailSessionCoordinator {
     }
 
     private func applyZOrder(activeWindowId: UInt32, orderedIds: [UInt32]) {
-        guard !isClosed else { return }
+        guard !isClosed, NSApp.isActive else { return }
+        for id in orderedIds.reversed() where id != activeWindowId {
+            if let win = windowControllers[id]?.window, win.isVisible {
+                win.orderFront(nil)
+            }
+        }
         if activeWindowId != 0,
            let wc = windowControllers[activeWindowId],
            let win = wc.window,
            win.isVisible,
-           win.canBecomeKey,
-           NSApp.isActive {
+           win.canBecomeKey {
             win.orderFront(nil)
-        }
-        for id in orderedIds.reversed() {
-            if let win = windowControllers[id]?.window, win.isVisible {
-                win.orderFront(nil)
-            }
         }
     }
 }

@@ -48,13 +48,17 @@ public final class DockProxyManager {
         var lastIconRevision: Int = -1
         var lastIconPath: String = ""
         var lastWindowsSignature: String = ""
+        var pendingIcon: (image: CGImage, revision: Int)?
     }
 
     private var managedProxies: [ProxyKey: ManagedProxy] = [:]
-    private var launchingKeys: Set<ProxyKey> = []
+    private var launchingTokens: [ProxyKey: UInt64] = [:]
+    private var nextLaunchToken: UInt64 = 1
     private var pendingTerminations: [ProxyKey: DispatchWorkItem] = [:]
     private var teardownGeneration: UInt64 = 0
+    private var profileTeardownGenerations: [UUID: UInt64] = [:]
     private var terminatingPIDs: Set<pid_t> = []
+    private var reservedBundleURLs: [String: String] = [:]
     private let bundleWriteQueue = DispatchQueue(label: "io.github.wininmac.dockproxy.io", qos: .utility)
 
     private init() {}
@@ -147,21 +151,44 @@ public final class DockProxyManager {
         let appKey = app.stableAppKey
         let key = ProxyKey(profileID: profile.id, appKey: appKey)
         let bundleID = Self.bundleIdentifier(profileID: profile.id, appKey: appKey)
-        let bundleURL = Self.resolveBundleURL(profile: profile, app: app, bundleID: bundleID)
+        let bundleURL = resolveBundleURL(profile: profile, app: app, bundleID: bundleID)
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
-            ?? pid.flatMap { NSRunningApplication(processIdentifier: $0) }
+            ?? pid.flatMap { pidVal -> NSRunningApplication? in
+                guard let app = NSRunningApplication(processIdentifier: pidVal),
+                      app.bundleIdentifier?.hasPrefix(Self.proxyBundleIdentifierPrefix) == true else {
+                    return nil
+                }
+                return app
+            }
         var state = managedProxies[key] ?? ManagedProxy(bundleID: bundleID, bundleURL: bundleURL)
         state.runningApp = running
         managedProxies[key] = state
         postHostEvent(action: "attachHost", profileID: profile.id, appKey: appKey, iconPath: state.lastIconPath)
     }
 
+    public func terminateWaitingColdLaunchProxy(profileID: UUID, appKey: String, pid: pid_t?) {
+        let key = ProxyKey(profileID: profileID, appKey: appKey)
+        managedProxies.removeValue(forKey: key)
+        postHostEvent(action: "terminate", profileID: profileID, appKey: appKey)
+        if let pid, pid > 0,
+           let running = NSRunningApplication(processIdentifier: pid),
+           !running.isTerminated,
+           running.bundleIdentifier?.hasPrefix(Self.proxyBundleIdentifierPrefix) == true {
+            terminateRunningProxyApp(running, profileID: profileID, appKey: appKey, immediately: true)
+        }
+    }
+
     public func terminateAllProxies(for profileID: UUID) {
-        teardownGeneration &+= 1
+        profileTeardownGenerations[profileID, default: 0] &+= 1
 
         let keysToCancel = pendingTerminations.keys.filter { $0.profileID == profileID }
         for key in keysToCancel {
             pendingTerminations.removeValue(forKey: key)?.cancel()
+        }
+
+        let launchKeysToRemove = launchingTokens.keys.filter { $0.profileID == profileID }
+        for key in launchKeysToRemove {
+            launchingTokens.removeValue(forKey: key)
         }
 
         let keysToStop = managedProxies.keys.filter { $0.profileID == profileID }
@@ -193,7 +220,7 @@ public final class DockProxyManager {
         for key in allKeys {
             terminateProxy(for: key, immediately: immediately)
         }
-        launchingKeys.removeAll()
+        launchingTokens.removeAll()
 
         postTerminateAllEvent(profileID: nil)
 
@@ -248,21 +275,29 @@ public final class DockProxyManager {
             )
         }
         managedProxies.removeAll()
-        launchingKeys.removeAll()
+        launchingTokens.removeAll()
     }
 
     public func terminateOrphanedProxy(profileID: UUID, appKey: String, pid: pid_t?) {
         postHostEvent(action: "terminate", profileID: profileID, appKey: appKey)
-        if let pid, pid > 0 {
+        if let pid, pid > 0,
+           let running = NSRunningApplication(processIdentifier: pid),
+           !running.isTerminated,
+           running.bundleIdentifier?.hasPrefix(Self.proxyBundleIdentifierPrefix) == true {
             markProxyTerminating(pid: pid)
-            if let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated {
-                terminateRunningProxyApp(running, profileID: profileID, appKey: appKey, immediately: true)
-            }
+            terminateRunningProxyApp(running, profileID: profileID, appKey: appKey, immediately: true)
         }
     }
 
     public func refreshExistingProxyBundlesIfNeeded() {
         let hostAppPath = Bundle.main.bundlePath
+        var preRenderedSymbols: [String: CGImage] = [:]
+        let commonSymbols = Set(["macwindow"] + RemoteAppCommandResolver.builtInCommands.map(\.symbolName))
+        for symbolName in commonSymbols {
+            if let cg = DockIconComposer.preRenderFallbackSymbol(named: symbolName) {
+                preRenderedSymbols[symbolName] = cg
+            }
+        }
         bundleWriteQueue.async {
             let fm = FileManager.default
             let dir = Self.appsDirectoryURL
@@ -284,7 +319,8 @@ public final class DockProxyManager {
                 let needsIconRefresh = (plist["WIMIconThemeVersion"] as? String) != Self.iconThemeVersion
                 let rawProgram = (plist["WIMAppProgram"] as? String) ?? ""
                 let needsAUMIDMigration = RemoteAppDefinition.isPackagedAUMID(rawProgram)
-                if !needsIconRefresh && !needsAUMIDMigration {
+                let needsHostPathUpdate = !hostAppPath.isEmpty && (plist["WIMHostAppPath"] as? String) != hostAppPath
+                if !needsIconRefresh && !needsAUMIDMigration && !needsHostPathUpdate {
                     continue
                 }
 
@@ -305,6 +341,7 @@ public final class DockProxyManager {
                         windowsIcon: nil,
                         appKey: appKey,
                         fallbackSymbolName: symbol,
+                        preRenderedFallbackSymbol: preRenderedSymbols[symbol] ?? preRenderedSymbols["macwindow"],
                         size: 512
                     ) {
                         if let pngData = DockIconComposer.encodePNG(from: composed) {
@@ -324,13 +361,7 @@ public final class DockProxyManager {
                     try? updatedData.write(to: plistURL, options: .atomic)
                 }
 
-                let sign = Process()
-                sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-                sign.arguments = ["--force", "--sign", "-", bundleURL.path]
-                sign.standardOutput = Pipe()
-                sign.standardError = Pipe()
-                try? sign.run()
-                sign.waitUntilExit()
+                _ = Self.runCodesign(at: bundleURL)
                 try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: bundleURL.path)
 
                 DispatchQueue.main.async {
@@ -343,7 +374,7 @@ public final class DockProxyManager {
     private func syncSingleApp(profile: ConnectionProfile, snapshot: DockAppSnapshot, key: ProxyKey) {
         let appKey = snapshot.app.stableAppKey
         let bundleID = Self.bundleIdentifier(profileID: profile.id, appKey: appKey)
-        let bundleURL = Self.resolveBundleURL(profile: profile, app: snapshot.app, bundleID: bundleID)
+        let bundleURL = resolveBundleURL(profile: profile, app: snapshot.app, bundleID: bundleID)
 
         var state = managedProxies[key] ?? ManagedProxy(bundleID: bundleID, bundleURL: bundleURL)
         let needsIconUpdate = state.lastIconRevision != snapshot.iconRevision
@@ -357,7 +388,19 @@ public final class DockProxyManager {
         let windowsJson = (try? String(data: JSONEncoder().encode(windowsPayload), encoding: .utf8)) ?? "[]"
 
         if let existingRunning {
+            let wasUnattached = (state.runningApp == nil)
             state.runningApp = existingRunning
+            if state.lastIconPath.isEmpty {
+                state.lastIconPath = bundleURL.appendingPathComponent("Contents/Resources/AppIcon.png").path
+            }
+            if wasUnattached {
+                postHostEvent(
+                    action: "attachHost",
+                    profileID: profile.id,
+                    appKey: appKey,
+                    iconPath: state.lastIconPath
+                )
+            }
             if state.lastWindowsSignature != windowsJson {
                 state.lastWindowsSignature = windowsJson
                 postHostEvent(
@@ -372,9 +415,11 @@ public final class DockProxyManager {
                 let iconPNGURL = bundleURL.appendingPathComponent("Contents/Resources/AppIcon.png")
                 state.lastIconRevision = targetRev
                 state.lastIconPath = iconPNGURL.path
+                state.pendingIcon = nil
                 managedProxies[key] = state
 
                 let symbol = snapshot.app.symbolName
+                let preRenderedSymbol = DockIconComposer.preRenderFallbackSymbol(named: symbol)
                 let hostPath = Bundle.main.bundlePath
                 let capturedApp = snapshot.app
                 bundleWriteQueue.async { [weak self] in
@@ -386,6 +431,7 @@ public final class DockProxyManager {
                         hostAppPath: hostPath,
                         windowsIcon: cgIcon,
                         fallbackSymbol: symbol,
+                        preRenderedFallbackSymbol: preRenderedSymbol,
                         forceRewriteExecutableAndPlist: false
                     )
                     if wrote {
@@ -405,19 +451,34 @@ public final class DockProxyManager {
             return
         }
 
+        if launchingTokens[key] != nil {
+            state.lastWindowsSignature = windowsJson
+            if let cgIcon = snapshot.icon, snapshot.iconRevision > state.lastIconRevision {
+                if state.pendingIcon == nil || snapshot.iconRevision > state.pendingIcon!.revision {
+                    state.pendingIcon = (image: cgIcon, revision: snapshot.iconRevision)
+                }
+            }
+            managedProxies[key] = state
+            return
+        }
+
         state.lastWindowsSignature = windowsJson
         state.lastIconRevision = snapshot.iconRevision
         state.lastIconPath = bundleURL.appendingPathComponent("Contents/Resources/AppIcon.png").path
+        state.pendingIcon = nil
         managedProxies[key] = state
 
-        guard !launchingKeys.contains(key) else { return }
-        launchingKeys.insert(key)
+        let token = nextLaunchToken
+        nextLaunchToken &+= 1
+        launchingTokens[key] = token
 
         let capturedIcon = snapshot.icon
         let capturedApp = snapshot.app
+        let preRenderedSymbol = DockIconComposer.preRenderFallbackSymbol(named: capturedApp.symbolName)
         let hostPath = Bundle.main.bundlePath
         let hostPID = getpid()
-        let expectedGeneration = self.teardownGeneration
+        let expectedGlobalGen = self.teardownGeneration
+        let expectedProfileGen = self.profileTeardownGenerations[profile.id] ?? 0
 
         bundleWriteQueue.async { [weak self] in
             let ready = Self.writeBundle(
@@ -428,19 +489,26 @@ public final class DockProxyManager {
                 hostAppPath: hostPath,
                 windowsIcon: capturedIcon,
                 fallbackSymbol: capturedApp.symbolName,
+                preRenderedFallbackSymbol: preRenderedSymbol,
                 forceRewriteExecutableAndPlist: true
             )
 
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 guard ready else {
-                    self.launchingKeys.remove(key)
+                    if self.launchingTokens[key] == token {
+                        self.launchingTokens.removeValue(forKey: key)
+                    }
                     return
                 }
-                guard self.teardownGeneration == expectedGeneration,
+                guard self.launchingTokens[key] == token,
+                      self.teardownGeneration == expectedGlobalGen,
+                      (self.profileTeardownGenerations[profile.id] ?? 0) == expectedProfileGen,
                       self.managedProxies[key] != nil,
                       self.pendingTerminations[key] == nil else {
-                    self.launchingKeys.remove(key)
+                    if self.launchingTokens[key] == token {
+                        self.launchingTokens.removeValue(forKey: key)
+                    }
                     return
                 }
 
@@ -453,12 +521,15 @@ public final class DockProxyManager {
                 NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { [weak self] app, error in
                     DispatchQueue.main.async {
                         guard let self else { return }
-                        self.launchingKeys.remove(key)
+                        if self.launchingTokens[key] == token {
+                            self.launchingTokens.removeValue(forKey: key)
+                        }
                         if let error {
                             AppLogger.rdp.error("Failed to open Dock proxy \(bundleURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
                             return
                         }
-                        guard self.teardownGeneration == expectedGeneration,
+                        guard self.teardownGeneration == expectedGlobalGen,
+                              (self.profileTeardownGenerations[profile.id] ?? 0) == expectedProfileGen,
                               var latest = self.managedProxies[key] else {
                             if let app {
                                 self.terminateRunningProxyApp(
@@ -471,6 +542,11 @@ public final class DockProxyManager {
                             return
                         }
                         latest.runningApp = app
+                        let pending = latest.pendingIcon
+                        latest.pendingIcon = nil
+                        if let pending, pending.revision > latest.lastIconRevision {
+                            latest.lastIconRevision = pending.revision
+                        }
                         self.managedProxies[key] = latest
                         self.postHostEvent(
                             action: "attachHost",
@@ -484,6 +560,33 @@ public final class DockProxyManager {
                             appKey: appKey,
                             windowsJson: latest.lastWindowsSignature
                         )
+                        if let pending, pending.revision > snapshot.iconRevision {
+                            let iconPNGPath = latest.lastIconPath
+                            let preRenderedPending = DockIconComposer.preRenderFallbackSymbol(named: capturedApp.symbolName)
+                            self.bundleWriteQueue.async { [weak self] in
+                                let wrote = Self.writeBundle(
+                                    at: bundleURL,
+                                    bundleID: bundleID,
+                                    profile: profile,
+                                    app: capturedApp,
+                                    hostAppPath: hostPath,
+                                    windowsIcon: pending.image,
+                                    fallbackSymbol: capturedApp.symbolName,
+                                    preRenderedFallbackSymbol: preRenderedPending,
+                                    forceRewriteExecutableAndPlist: false
+                                )
+                                if wrote {
+                                    DispatchQueue.main.async { [weak self] in
+                                        self?.postHostEvent(
+                                            action: "iconUpdated",
+                                            profileID: profile.id,
+                                            appKey: appKey,
+                                            iconPath: iconPNGPath
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -620,22 +723,57 @@ public final class DockProxyManager {
         )
     }
 
-    private static func resolveBundleURL(
+    private func resolveBundleURL(
         profile: ConnectionProfile,
         app: RemoteAppDefinition,
         bundleID: String
     ) -> URL {
-        let dir = appsDirectoryURL
-        let baseName = sanitizeFileNameComponent(app.name, fallback: sanitizeFileNameComponent(app.stableAppKey))
+        let dir = Self.appsDirectoryURL
+        let baseName = Self.sanitizeFileNameComponent(app.name, fallback: Self.sanitizeFileNameComponent(app.stableAppKey))
         let primaryURL = dir.appendingPathComponent("\(baseName).app", isDirectory: true)
-        let primaryPlist = primaryURL.appendingPathComponent("Contents/Info.plist")
-        if let dict = NSDictionary(contentsOf: primaryPlist) as? [String: Any],
-           let existingID = dict["CFBundleIdentifier"] as? String,
-           existingID != bundleID {
-            let profileSuffix = sanitizeFileNameComponent(profile.displayName, fallback: String(profile.id.uuidString.prefix(6)))
-            return dir.appendingPathComponent("\(baseName) - \(profileSuffix).app", isDirectory: true)
+        if !isBundleURLConflicting(primaryURL, expectedBundleID: bundleID) {
+            reservedBundleURLs[primaryURL.path] = bundleID
+            return primaryURL
         }
-        return primaryURL
+        let profileSuffix = Self.sanitizeFileNameComponent(profile.displayName, fallback: String(profile.id.uuidString.prefix(6)))
+        let secondaryURL = dir.appendingPathComponent("\(baseName) - \(profileSuffix).app", isDirectory: true)
+        if !isBundleURLConflicting(secondaryURL, expectedBundleID: bundleID) {
+            reservedBundleURLs[secondaryURL.path] = bundleID
+            return secondaryURL
+        }
+        let shortID = bundleID.replacingOccurrences(of: Self.proxyBundleIdentifierPrefix, with: "")
+        let uniqueURL = dir.appendingPathComponent("\(baseName) - \(profileSuffix) (\(shortID)).app", isDirectory: true)
+        reservedBundleURLs[uniqueURL.path] = bundleID
+        return uniqueURL
+    }
+
+    private func isBundleURLConflicting(_ url: URL, expectedBundleID: String) -> Bool {
+        if let reserved = reservedBundleURLs[url.path], reserved != expectedBundleID {
+            return true
+        }
+        let plist = url.appendingPathComponent("Contents/Info.plist")
+        if let dict = NSDictionary(contentsOf: plist) as? [String: Any],
+           let existingID = dict["CFBundleIdentifier"] as? String,
+           existingID != expectedBundleID {
+            return true
+        }
+        return false
+    }
+
+    nonisolated private static func runCodesign(at bundleURL: URL) -> Bool {
+        let sign = Process()
+        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        sign.arguments = ["--force", "--sign", "-", bundleURL.path]
+        sign.standardOutput = FileHandle.nullDevice
+        sign.standardError = FileHandle.nullDevice
+        do {
+            try sign.run()
+            sign.waitUntilExit()
+            return sign.terminationStatus == 0
+        } catch {
+            AppLogger.rdp.error("Failed to invoke codesign for \(bundleURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return false
+        }
     }
 
     nonisolated private static func writeBundle(
@@ -646,6 +784,7 @@ public final class DockProxyManager {
         hostAppPath: String,
         windowsIcon: CGImage?,
         fallbackSymbol: String,
+        preRenderedFallbackSymbol: CGImage?,
         forceRewriteExecutableAndPlist: Bool
     ) -> Bool {
         let fm = FileManager.default
@@ -697,6 +836,7 @@ public final class DockProxyManager {
             windowsIcon: windowsIcon,
             appKey: app.stableAppKey,
             fallbackSymbolName: fallbackSymbol,
+            preRenderedFallbackSymbol: preRenderedFallbackSymbol,
             size: 512
         ) {
             if let pngData = DockIconComposer.encodePNG(from: composed) {
@@ -747,13 +887,9 @@ public final class DockProxyManager {
         }
 
         if didModifyBundle {
-            let sign = Process()
-            sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-            sign.arguments = ["--force", "--sign", "-", bundleURL.path]
-            sign.standardOutput = Pipe()
-            sign.standardError = Pipe()
-            try? sign.run()
-            sign.waitUntilExit()
+            guard Self.runCodesign(at: bundleURL) else {
+                return false
+            }
             try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: bundleURL.path)
             DispatchQueue.main.async {
                 NSWorkspace.shared.noteFileSystemChanged(bundleURL.path)
@@ -768,6 +904,13 @@ public struct PendingDockLaunchRequest: Identifiable, Equatable {
     public let id = UUID()
     public let profile: ConnectionProfile
     public let app: RemoteAppDefinition
+    public let proxyPID: pid_t?
+
+    public init(profile: ConnectionProfile, app: RemoteAppDefinition, proxyPID: pid_t? = nil) {
+        self.profile = profile
+        self.app = app
+        self.proxyPID = proxyPID
+    }
 }
 
 @MainActor
@@ -808,7 +951,7 @@ public final class DockProxyHostBridge: ObservableObject {
             object: nil,
             queue: .main
         ) { _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 DockProxyManager.shared.terminateAllProxiesImmediately()
             }
         }
@@ -992,14 +1135,20 @@ public final class DockProxyHostBridge: ObservableObject {
             }
             DockProxyManager.shared.attachColdLaunchedProxy(profile: profile, app: resolvedApp, pid: proxyPID)
         } else {
+            DockProxyManager.shared.attachColdLaunchedProxy(profile: profile, app: resolvedApp, pid: proxyPID)
             activateControlCenterWindow()
-            pendingPasswordLaunch = PendingDockLaunchRequest(profile: profile, app: resolvedApp)
+            if let existing = pendingPasswordLaunch,
+               existing.profile.id == profile.id,
+               existing.app.stableAppKey == resolvedApp.stableAppKey {
+                return
+            }
+            pendingPasswordLaunch = PendingDockLaunchRequest(profile: profile, app: resolvedApp, proxyPID: proxyPID)
         }
     }
 
     private func activateControlCenterWindow() {
         NSApp.activate(ignoringOtherApps: true)
-        for win in NSApp.windows where win.title == "WinInMac" || win.canBecomeMain {
+        for win in NSApp.windows where win.title == "WinInMac" && !(win.windowController is RemoteSessionWindowController) && !win.className.contains("RailNativeWindow") {
             if win.isMiniaturized {
                 win.deminiaturize(nil)
             }

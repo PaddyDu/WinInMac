@@ -50,6 +50,9 @@ public enum RailIconDecoder {
             }
         }
 
+        let maxColors = 1 << bpp
+        let colorTableEntrySize = (bpp <= 8 && payload.colorTable.count == maxColors * 3) ? 3 : 4
+
         payload.bitsColor.withUnsafeBytes { colorRaw in
             payload.bitsMask.withUnsafeBytes { maskRaw in
                 payload.colorTable.withUnsafeBytes { tableRaw in
@@ -99,14 +102,14 @@ public enum RailIconDecoder {
                                 g = UInt8(((val >> 5) & 0x1F) * 255 / 31)
                                 b = UInt8((val & 0x1F) * 255 / 31)
                             case 8:
-                                (r, g, b) = lookupColor(index: Int(srcRow[x]), table: tableBase, tableCount: tableCount)
+                                (r, g, b) = lookupColor(index: Int(srcRow[x]), table: tableBase, tableCount: tableCount, entrySize: colorTableEntrySize)
                             case 4:
                                 let byte = srcRow[x >> 1]
                                 let idx = (x & 1) == 0 ? ((byte >> 4) & 0x0F) : (byte & 0x0F)
-                                (r, g, b) = lookupColor(index: Int(idx), table: tableBase, tableCount: tableCount)
+                                (r, g, b) = lookupColor(index: Int(idx), table: tableBase, tableCount: tableCount, entrySize: colorTableEntrySize)
                             case 1:
                                 let idx = (srcRow[x >> 3] >> (7 - (x & 7))) & 1
-                                (r, g, b) = lookupColor(index: Int(idx), table: tableBase, tableCount: tableCount)
+                                (r, g, b) = lookupColor(index: Int(idx), table: tableBase, tableCount: tableCount, entrySize: colorTableEntrySize)
                             default:
                                 break
                             }
@@ -158,14 +161,12 @@ public enum RailIconDecoder {
     private static func lookupColor(
         index: Int,
         table: UnsafePointer<UInt8>?,
-        tableCount: Int
+        tableCount: Int,
+        entrySize: Int
     ) -> (UInt8, UInt8, UInt8) {
         guard let table, index >= 0 else { return (0, 0, 0) }
-        // FreeRDP / Windows palette entries are RGBQUAD (4 bytes: B, G, R, Reserved)
-        // or 3-byte RGBTRIPLE depending on server color table size.
-        let entrySize = tableCount >= (index + 1) * 4 ? 4 : 3
         let offset = index * entrySize
-        guard offset + 2 < tableCount else { return (0, 0, 0) }
+        guard offset + entrySize <= tableCount else { return (0, 0, 0) }
         return (table[offset + 2], table[offset + 1], table[offset])
     }
 }

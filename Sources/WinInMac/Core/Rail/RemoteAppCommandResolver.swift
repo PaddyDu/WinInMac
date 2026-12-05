@@ -156,27 +156,44 @@ public enum RemoteAppCommandResolver {
         let stem = lowerExe.hasSuffix(".exe") ? String(lowerExe.dropLast(4)) : lowerExe
 
         // 1. Saved / recent user apps take priority.
-        if let saved = savedApps.first(where: { candidate in
+        let savedMatches: [(candidate: RemoteAppDefinition, exactNameMatch: Bool)] = savedApps.compactMap { candidate in
             let normalized = candidate.normalizedForExecution()
             let candKey = normalized.stableAppKey
             let candStem = candKey.hasSuffix(".exe") ? String(candKey.dropLast(4)) : candKey
-            return normalized.name.caseInsensitiveCompare(exe) == .orderedSame
-                || normalized.program.caseInsensitiveCompare(exe) == .orderedSame
-                || candidate.program.caseInsensitiveCompare(exe) == .orderedSame
-                || candKey == lowerExe
-                || candStem == stem
-        }) {
-            let normalizedSaved = saved.normalizedForExecution()
+            let isSavedAUMID = RemoteAppDefinition.extractAUMIDFromShellArgs(normalized.arguments) != nil
+
+            let nameMatched = normalized.name.caseInsensitiveCompare(exe) == .orderedSame
+            let keyMatched = candKey == lowerExe || candStem == stem
+            let programMatched = !isSavedAUMID && (
+                normalized.program.caseInsensitiveCompare(exe) == .orderedSame
+                    || candidate.program.caseInsensitiveCompare(exe) == .orderedSame
+            )
+            guard nameMatched || keyMatched || programMatched else { return nil }
+            return (normalized, nameMatched)
+        }
+
+        if let bestSaved = savedMatches.first(where: { entry in
+            !args.isEmpty
+                || entry.exactNameMatch
+                || RemoteAppDefinition.extractAUMIDFromShellArgs(entry.candidate.arguments) != nil
+                || entry.candidate.arguments.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) ?? savedMatches.first {
+            let normalizedSaved = bestSaved.candidate
+            let isSavedAUMID = RemoteAppDefinition.extractAUMIDFromShellArgs(normalizedSaved.arguments) != nil
             let resolvedArgs: String
             if args.isEmpty {
-                resolvedArgs = normalizedSaved.arguments
+                if bestSaved.exactNameMatch || isSavedAUMID {
+                    resolvedArgs = normalizedSaved.arguments
+                } else {
+                    resolvedArgs = ""
+                }
             } else if let aumid = RemoteAppDefinition.extractAUMIDFromShellArgs(normalizedSaved.arguments) {
                 resolvedArgs = "shell:AppsFolder\\\(aumid) \(args)"
             } else {
                 resolvedArgs = args
             }
             return RemoteAppDefinition(
-                id: args.isEmpty ? normalizedSaved.id : UUID(),
+                id: resolvedArgs == normalizedSaved.arguments ? normalizedSaved.id : UUID(),
                 name: normalizedSaved.name,
                 program: normalizedSaved.program,
                 arguments: resolvedArgs,

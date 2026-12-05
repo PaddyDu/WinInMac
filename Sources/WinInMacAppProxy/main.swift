@@ -67,6 +67,7 @@ private final class AppProxyDelegate: NSObject, NSApplicationDelegate {
         observeHostEvents()
 
         guard !profileID.isEmpty, !appKey.isEmpty else {
+            allowTerminate = true
             NSApp.terminate(nil)
             return
         }
@@ -376,6 +377,11 @@ private final class AppProxyDelegate: NSObject, NSApplicationDelegate {
         }
         source.resume()
         hostExitSource = source
+
+        if kill(pid, 0) != 0 && errno == ESRCH {
+            allowTerminate = true
+            NSApp.terminate(nil)
+        }
     }
 
     private func currentRunningHostApp() -> NSRunningApplication? {

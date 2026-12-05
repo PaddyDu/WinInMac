@@ -135,6 +135,7 @@ struct WIMRDPSession {
     uint32_t dirtyMinY;
     uint32_t dirtyMaxX;
     uint32_t dirtyMaxY;
+    uint32_t paintLockDepth;
     atomic_bool frameNotifyPending;
 
     DispClientContext* disp;
@@ -142,6 +143,7 @@ struct WIMRDPSession {
     uint32_t maxMonitorAreaFactorA;
     uint32_t maxMonitorAreaFactorB;
     bool clipboardReady;
+    bool hasServerClipCaps;
     bool serverUseLongFormatNames;
     uint32_t serverClipFlags;
     uint32_t negotiatedClipFlags;
@@ -342,8 +344,10 @@ static UINT wim_cliprdr_monitor_ready(CliprdrClientContext* cliprdr,
     bool useLongNames = false;
     if (session) {
         pthread_mutex_lock(&session->channelLock);
-        if (session->serverClipFlags != 0) {
+        if (session->hasServerClipCaps) {
             desiredFlags &= session->serverClipFlags;
+        } else {
+            desiredFlags = 0;
         }
         session->negotiatedClipFlags = desiredFlags;
         session->clipboardReady = true;
@@ -401,6 +405,7 @@ static UINT wim_cliprdr_server_capabilities(CliprdrClientContext* cliprdr,
                 const CLIPRDR_GENERAL_CAPABILITY_SET* gen =
                     (const CLIPRDR_GENERAL_CAPABILITY_SET*)set;
                 loggedFlags = gen->generalFlags;
+                session->hasServerClipCaps = true;
                 session->serverClipFlags = gen->generalFlags;
                 if (gen->generalFlags & CB_USE_LONG_FORMAT_NAMES) {
                     session->serverUseLongFormatNames = true;
@@ -606,6 +611,7 @@ static UINT wim_cliprdr_server_format_data_request(CliprdrClientContext* cliprdr
         if (snapshot && count > 0) {
             FILEDESCRIPTORW* descriptors = (FILEDESCRIPTORW*)calloc(count, sizeof(FILEDESCRIPTORW));
             if (descriptors) {
+                bool convOk = true;
                 for (size_t i = 0; i < count; i++) {
                     descriptors[i].dwFlags = FD_ATTRIBUTES | FD_FILESIZE | FD_WRITESTIME | FD_PROGRESSUI;
                     descriptors[i].dwFileAttributes =
@@ -621,21 +627,29 @@ static UINT wim_cliprdr_server_format_data_request(CliprdrClientContext* cliprdr
                         descriptors[i].ftLastWriteTime.dwHighDateTime = (DWORD)((fileTime >> 32) & 0xFFFFFFFFu);
                     }
 
-                    if (snapshot[i].relativeWindowsPath) {
-                        (void)ConvertUtf8NToWChar(snapshot[i].relativeWindowsPath,
-                                                  strlen(snapshot[i].relativeWindowsPath),
-                                                  descriptors[i].cFileName,
-                                                  259);
-                        descriptors[i].cFileName[259] = 0;
+                    if (!snapshot[i].relativeWindowsPath || snapshot[i].relativeWindowsPath[0] == '\0') {
+                        convOk = false;
+                        break;
                     }
+                    SSIZE_T conv = ConvertUtf8NToWChar(snapshot[i].relativeWindowsPath,
+                                                       strlen(snapshot[i].relativeWindowsPath),
+                                                       descriptors[i].cFileName,
+                                                       259);
+                    if (conv <= 0) {
+                        convOk = false;
+                        break;
+                    }
+                    descriptors[i].cFileName[259] = 0;
                 }
-                UINT serRc = cliprdr_serialize_file_list_ex(clipFlags,
-                                                            descriptors,
-                                                            (UINT32)count,
-                                                            &serialized,
-                                                            &serializedLen);
-                if (serRc == CHANNEL_RC_OK && serialized && serializedLen > 0) {
-                    ok = true;
+                if (convOk) {
+                    UINT serRc = cliprdr_serialize_file_list_ex(clipFlags,
+                                                                descriptors,
+                                                                (UINT32)count,
+                                                                &serialized,
+                                                                &serializedLen);
+                    if (serRc == CHANNEL_RC_OK && serialized && serializedLen > 0) {
+                        ok = true;
+                    }
                 }
                 free(descriptors);
             }
@@ -706,8 +720,14 @@ static UINT wim_cliprdr_server_format_data_response(CliprdrClientContext* cliprd
                                                     const CLIPRDR_FORMAT_DATA_RESPONSE* response) {
     WIMRDPSession* session = (WIMRDPSession*)cliprdr->custom;
     if (!session || !atomic_load(&session->clipboardEnabled) || !response) {
+        if (session) {
+            session->requestedClipboardEncoding = WIM_CLIP_ENCODING_NONE;
+        }
         return CHANNEL_RC_OK;
     }
+
+    WIMClipboardEncoding enc = session->requestedClipboardEncoding;
+    session->requestedClipboardEncoding = WIM_CLIP_ENCODING_NONE;
 
     if (!(response->common.msgFlags & CB_RESPONSE_OK) ||
         !response->requestedFormatData ||
@@ -715,7 +735,7 @@ static UINT wim_cliprdr_server_format_data_response(CliprdrClientContext* cliprd
         return CHANNEL_RC_OK;
     }
 
-    if (session->requestedClipboardEncoding == WIM_CLIP_ENCODING_FILE_LIST) {
+    if (enc == WIM_CLIP_ENCODING_FILE_LIST) {
         if (!session->callbacks.onClipboardFilesAnnounced) {
             return CHANNEL_RC_OK;
         }
@@ -777,11 +797,11 @@ static UINT wim_cliprdr_server_format_data_response(CliprdrClientContext* cliprd
         return CHANNEL_RC_OK;
     }
 
-    if (session->requestedClipboardEncoding == WIM_CLIP_ENCODING_PNG ||
-        session->requestedClipboardEncoding == WIM_CLIP_ENCODING_DIB) {
+    if (enc == WIM_CLIP_ENCODING_PNG ||
+        enc == WIM_CLIP_ENCODING_DIB) {
         if (response->common.dataLen <= WIM_MAX_CLIPBOARD_IMAGE_BYTES &&
             session->callbacks.onClipboardImageReceived) {
-            bool isPng = (session->requestedClipboardEncoding == WIM_CLIP_ENCODING_PNG);
+            bool isPng = (enc == WIM_CLIP_ENCODING_PNG);
             session->callbacks.onClipboardImageReceived(
                 session->callbacks.userData,
                 response->requestedFormatData,
@@ -794,7 +814,7 @@ static UINT wim_cliprdr_server_format_data_response(CliprdrClientContext* cliprd
 
     if (response->common.dataLen <= WIM_MAX_CLIPBOARD_BYTES &&
         session->callbacks.onClipboardDataReceived) {
-        if (session->requestedClipboardEncoding == WIM_CLIP_ENCODING_UTF8) {
+        if (enc == WIM_CLIP_ENCODING_UTF8) {
             size_t wcharCount = 0;
             WCHAR* utf16 = ConvertUtf8NToWCharAlloc(
                 (const char*)response->requestedFormatData,
@@ -811,7 +831,7 @@ static UINT wim_cliprdr_server_format_data_response(CliprdrClientContext* cliprd
                 }
                 free(utf16);
             }
-        } else if (session->requestedClipboardEncoding == WIM_CLIP_ENCODING_ANSI) {
+        } else if (enc == WIM_CLIP_ENCODING_ANSI) {
             size_t n = response->common.dataLen;
             if (n > 0 && response->requestedFormatData) {
                 uint8_t* utf16 = (uint8_t*)calloc(n + 1, 2);
@@ -832,7 +852,7 @@ static UINT wim_cliprdr_server_format_data_response(CliprdrClientContext* cliprd
                     free(utf16);
                 }
             }
-        } else {
+        } else if (enc == WIM_CLIP_ENCODING_UTF16LE) {
             session->callbacks.onClipboardDataReceived(session->callbacks.userData,
                                                        response->requestedFormatData,
                                                        response->common.dataLen);
@@ -1081,11 +1101,13 @@ static UINT wim_rail_complete_handshake(RailClientContext* rail) {
 
     UINT32 w = session->initialWidth;
     UINT32 h = session->initialHeight;
+    pthread_mutex_lock(&session->frameLock);
     if (session->rdpCtx && session->rdpCtx->gdi &&
         session->rdpCtx->gdi->width > 0 && session->rdpCtx->gdi->height > 0) {
         w = (UINT32)session->rdpCtx->gdi->width;
         h = (UINT32)session->rdpCtx->gdi->height;
     }
+    pthread_mutex_unlock(&session->frameLock);
     (void)wim_rail_send_sysparam(rail, SPI_SET_DRAG_FULL_WINDOWS, w, h);
     (void)wim_rail_send_sysparam(rail, SPI_SET_KEYBOARD_CUES, w, h);
     (void)wim_rail_send_sysparam(rail, SPI_SET_KEYBOARD_PREF, w, h);
@@ -1436,6 +1458,7 @@ static void wim_on_channel_disconnected(void* context, const ChannelDisconnected
         } else if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0) {
             session->cliprdr = NULL;
             session->clipboardReady = false;
+            session->hasServerClipCaps = false;
             session->serverUseLongFormatNames = false;
             session->serverClipFlags = 0;
             session->negotiatedClipFlags = 0;
@@ -1562,6 +1585,7 @@ static BOOL wim_begin_paint(rdpContext* context) {
         return FALSE;
     }
     pthread_mutex_lock(&session->frameLock);
+    session->paintLockDepth++;
     context->gdi->primary->hdc->hwnd->invalid->null = TRUE;
     return TRUE;
 }
@@ -1569,6 +1593,13 @@ static BOOL wim_begin_paint(rdpContext* context) {
 static BOOL wim_end_paint(rdpContext* context) {
     WIMRDPSession* session = wim_session_from_context(context);
     if (!session) return FALSE;
+    pthread_mutex_lock(&session->frameLock);
+    if (session->paintLockDepth == 0) {
+        pthread_mutex_unlock(&session->frameLock);
+        return TRUE;
+    }
+    session->paintLockDepth--;
+
     rdpGdi* gdi = context->gdi;
     UINT32 x = 0, y = 0, w = 0, h = 0;
     bool shouldNotify = false;
@@ -1576,12 +1607,12 @@ static BOOL wim_end_paint(rdpContext* context) {
     if (gdi && gdi->primary && gdi->primary->hdc && gdi->primary->hdc->hwnd) {
         HGDI_RGN inv = gdi->primary->hdc->hwnd->invalid;
         if (inv && !inv->null && inv->w > 0 && inv->h > 0 && gdi->width > 0 && gdi->height > 0) {
-            INT32 x1 = inv->x > 0 ? inv->x : 0;
-            INT32 y1 = inv->y > 0 ? inv->y : 0;
-            INT32 x2 = inv->x + inv->w;
-            INT32 y2 = inv->y + inv->h;
-            if (x2 > gdi->width) x2 = gdi->width;
-            if (y2 > gdi->height) y2 = gdi->height;
+            int64_t x1 = inv->x > 0 ? (int64_t)inv->x : 0;
+            int64_t y1 = inv->y > 0 ? (int64_t)inv->y : 0;
+            int64_t x2 = (int64_t)inv->x + (int64_t)inv->w;
+            int64_t y2 = (int64_t)inv->y + (int64_t)inv->h;
+            if (x2 > (int64_t)gdi->width) x2 = (int64_t)gdi->width;
+            if (y2 > (int64_t)gdi->height) y2 = (int64_t)gdi->height;
             if (x2 > x1 && y2 > y1) {
                 x = (UINT32)x1;
                 y = (UINT32)y1;
@@ -1605,6 +1636,7 @@ static BOOL wim_end_paint(rdpContext* context) {
         }
     }
 
+    pthread_mutex_unlock(&session->frameLock);
     pthread_mutex_unlock(&session->frameLock);
 
     if (shouldNotify && session->callbacks.onFrameUpdated) {
@@ -1811,6 +1843,7 @@ static void wim_post_disconnect(freerdp* instance) {
     session->rail = NULL;
     session->railReady = false;
     session->clipboardReady = false;
+    session->hasServerClipCaps = false;
     session->serverUseLongFormatNames = false;
     session->serverClipFlags = 0;
     session->negotiatedClipFlags = 0;
@@ -1824,8 +1857,14 @@ static void wim_post_disconnect(freerdp* instance) {
     pthread_mutex_unlock(&session->clipLock);
 
     pthread_mutex_lock(&session->frameLock);
+    uint32_t remaining = session->paintLockDepth;
+    session->paintLockDepth = 0;
     gdi_free(instance);
     pthread_mutex_unlock(&session->frameLock);
+    while (remaining > 0) {
+        pthread_mutex_unlock(&session->frameLock);
+        remaining--;
+    }
 
     if (instance->context && instance->context->pubSub) {
         PubSub_UnsubscribeChannelConnected(instance->context->pubSub, wim_on_channel_connected);
@@ -1899,9 +1938,6 @@ static void* wim_worker_main(void* arg) {
             break;
         }
         if (!freerdp_check_event_handles(context)) {
-            if (freerdp_get_last_error(context) == FREERDP_ERROR_SUCCESS) {
-                continue;
-            }
             break;
         }
     }
@@ -1909,6 +1945,16 @@ static void* wim_worker_main(void* arg) {
     UINT32 err = freerdp_get_last_error(context);
     const char* errName = freerdp_get_last_error_name(err);
     const char* errStr = freerdp_get_last_error_string(err);
+
+    pthread_mutex_lock(&session->channelLock);
+    atomic_store(&session->isConnected, false);
+    session->disp = NULL;
+    session->cliprdr = NULL;
+    session->rail = NULL;
+    session->railReady = false;
+    session->clipboardReady = false;
+    session->hasServerClipCaps = false;
+    pthread_mutex_unlock(&session->channelLock);
 
     freerdp_disconnect(instance);
 

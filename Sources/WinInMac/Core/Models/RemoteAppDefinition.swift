@@ -299,6 +299,7 @@ public struct RailWindowModel: Identifiable, Equatable, Sendable {
     public var style: UInt32 = 0
     public var extendedStyle: UInt32 = 0
     public var hasStyle: Bool = false
+    public var hasShowState: Bool = false
     public var showState: UInt32 = RailWindowFieldFlags.showNormal
     public var title: String = ""
     public var windowOffsetX: Int32 = 0
@@ -331,6 +332,7 @@ public struct RailWindowModel: Identifiable, Equatable, Sendable {
         }
         if (flags & RailWindowFieldFlags.show) != 0 {
             showState = update.showState
+            hasShowState = true
         }
         if (flags & RailWindowFieldFlags.title) != 0 {
             title = update.title
@@ -376,7 +378,7 @@ public struct RailWindowModel: Identifiable, Equatable, Sendable {
         guard (style & RailWindowFieldFlags.wsChild) == 0 else { return false }
         guard windowOffsetX > -30_000, windowOffsetY > -30_000 else { return false }
         if hasStyle && (style & RailWindowFieldFlags.wsVisible) == 0 {
-            let explicitShow = (showState == RailWindowFieldFlags.showNormal || showState == RailWindowFieldFlags.showMaximized)
+            let explicitShow = hasShowState && (showState == RailWindowFieldFlags.showNormal || showState == RailWindowFieldFlags.showMaximized)
             return explicitShow
         }
         return true
@@ -398,11 +400,21 @@ public struct RailWindowModel: Identifiable, Equatable, Sendable {
     }
 
     public var isDockEligibleAppWindow: Bool {
-        guard isVisibleOnMac, !isPopupOrToolWindow, !isNonActivating else {
+        guard !isPopupOrToolWindow, !isNonActivating else {
             return false
         }
-        guard windowWidth >= 80, windowHeight >= 60 else {
-            return false
+        if !isMinimized {
+            guard isVisibleOnMac, windowWidth >= 80, windowHeight >= 60 else {
+                return false
+            }
+        } else {
+            guard showState != RailWindowFieldFlags.showHide,
+                  (style & RailWindowFieldFlags.wsChild) == 0 else {
+                return false
+            }
+            if hasStyle && (style & RailWindowFieldFlags.wsVisible) == 0 && !hasShowState {
+                return false
+            }
         }
 
         let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

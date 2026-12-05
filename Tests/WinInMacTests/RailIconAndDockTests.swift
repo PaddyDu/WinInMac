@@ -544,4 +544,64 @@ final class RailIconAndDockTests: XCTestCase {
         XCTAssertEqual(latestProfile.savedRemoteApps.count, 1)
         XCTAssertEqual(latestProfile.savedRemoteApps.first?.stableAppKey, "notepad.exe")
     }
+
+    func testDecode4bppThreeByteRGBTRIPLEPalette() throws {
+        // 2x1 4bpp image: pixel 0 -> index 0 (Red: B=0,G=0,R=255), pixel 1 -> index 1 (Blue: B=255,G=0,R=0)
+        // 16 entries * 3 bytes = 48 bytes RGBTRIPLE palette.
+        var colorTable = Data(repeating: 0, count: 16 * 3)
+        colorTable[0] = 0; colorTable[1] = 0; colorTable[2] = 255 // index 0 = Red (BGR)
+        colorTable[3] = 255; colorTable[4] = 0; colorTable[5] = 0 // index 1 = Blue (BGR)
+
+        let bitsColor = Data([0x01, 0x00]) // WORD-aligned row (nibble 0 = 0, nibble 1 = 1)
+        let payload = RailWindowIconPayload(
+            windowId: 11,
+            cacheId: 0,
+            cacheEntry: 0,
+            bpp: 4,
+            width: 2,
+            height: 1,
+            isBig: false,
+            bitsColor: bitsColor,
+            bitsMask: Data(),
+            colorTable: colorTable
+        )
+        let cgImage = try XCTUnwrap(RailIconDecoder.decodeIcon(payload))
+        let data = try XCTUnwrap(cgImage.dataProvider?.data as Data?)
+        // Pixel 0: Red (255, 0, 0, 255)
+        XCTAssertEqual(data[0], 255)
+        XCTAssertEqual(data[1], 0)
+        XCTAssertEqual(data[2], 0)
+        XCTAssertEqual(data[3], 255)
+        // Pixel 1: Blue (0, 0, 255, 255)
+        XCTAssertEqual(data[4], 0)
+        XCTAssertEqual(data[5], 0)
+        XCTAssertEqual(data[6], 255)
+        XCTAssertEqual(data[7], 255)
+    }
+
+    func testCommandResolverDoesNotHijackExplorerWithSavedAUMIDOrReplayMruArgs() throws {
+        let savedAUMID = RemoteAppDefinition(
+            name: "Codex",
+            program: "OpenAI.Codex_2p2nqsd0c76g0!App"
+        ).normalizedForExecution()
+        let savedCmdWithArgs = RemoteAppDefinition(
+            name: "命令提示符",
+            program: #"C:\Windows\System32\cmd.exe"#,
+            arguments: "/c ipconfig"
+        )
+        let savedApps = [savedAUMID, savedCmdWithArgs]
+
+        let explorer = try XCTUnwrap(
+            RemoteAppCommandResolver.resolve(#"C:\Windows\explorer.exe"#, savedApps: savedApps)
+        )
+        XCTAssertEqual(explorer.program, #"C:\Windows\explorer.exe"#)
+        XCTAssertEqual(explorer.arguments, "")
+
+        let bareCmd = try XCTUnwrap(
+            RemoteAppCommandResolver.resolve("cmd", savedApps: savedApps)
+        )
+        XCTAssertEqual(bareCmd.program, #"C:\Windows\System32\cmd.exe"#)
+        XCTAssertEqual(bareCmd.arguments, "")
+        XCTAssertNotEqual(bareCmd.id, savedCmdWithArgs.id)
+    }
 }

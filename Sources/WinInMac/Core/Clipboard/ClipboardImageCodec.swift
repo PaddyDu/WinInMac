@@ -35,10 +35,12 @@ public enum ClipboardImageCodec {
         }
 
         guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
+              hasAcceptableDimensions(source),
               let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
               cgImage.width > 0, cgImage.height > 0,
               cgImage.width <= maxPixelDimension,
-              cgImage.height <= maxPixelDimension else {
+              cgImage.height <= maxPixelDimension,
+              isWithinDecodedByteLimit(width: cgImage.width, height: cgImage.height) else {
             return nil
         }
 
@@ -103,13 +105,15 @@ public enum ClipboardImageCodec {
     public static func encodeForWindows(imageData: Data) -> EncodedWindowsImage? {
         guard !imageData.isEmpty, imageData.count <= maxImageByteLength,
               let source = CGImageSourceCreateWithData(imageData as CFData, nil),
+              hasAcceptableDimensions(source),
               let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             return nil
         }
 
         let width = cgImage.width
         let height = cgImage.height
-        guard width > 0, height > 0, width <= maxPixelDimension, height <= maxPixelDimension else {
+        guard width > 0, height > 0, width <= maxPixelDimension, height <= maxPixelDimension,
+              isWithinDecodedByteLimit(width: width, height: height) else {
             return nil
         }
 
@@ -121,9 +125,6 @@ public enum ClipboardImageCodec {
 
         let bytesPerRow = width * 4
         let pixelByteCount = bytesPerRow * height
-        guard pixelByteCount + 40 <= maxImageByteLength else {
-            return nil
-        }
 
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo(
@@ -177,15 +178,39 @@ public enum ClipboardImageCodec {
         return EncodedWindowsImage(pngData: pngData, dibData: dibData)
     }
 
+    private static func hasAcceptableDimensions(_ source: CGImageSource) -> Bool {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int else {
+            return true
+        }
+        return isWithinDecodedByteLimit(width: width, height: height)
+    }
+
+    private static func isWithinDecodedByteLimit(width: Int, height: Int) -> Bool {
+        guard width > 0, height > 0,
+              width <= maxPixelDimension, height <= maxPixelDimension else {
+            return false
+        }
+        let (pixels, mulOverflow) = width.multipliedReportingOverflow(by: height)
+        guard !mulOverflow else { return false }
+        let (pixelBytes, byteOverflow) = pixels.multipliedReportingOverflow(by: 4)
+        guard !byteOverflow else { return false }
+        let (totalBytes, addOverflow) = pixelBytes.addingReportingOverflow(40)
+        return !addOverflow && totalBytes <= maxImageByteLength
+    }
+
     private static func readUInt16LE(_ data: Data, offset: Int) -> UInt16 {
-        UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+        let base = data.startIndex + offset
+        return UInt16(data[base]) | (UInt16(data[base + 1]) << 8)
     }
 
     private static func readUInt32LE(_ data: Data, offset: Int) -> UInt32 {
-        UInt32(data[offset])
-            | (UInt32(data[offset + 1]) << 8)
-            | (UInt32(data[offset + 2]) << 16)
-            | (UInt32(data[offset + 3]) << 24)
+        let base = data.startIndex + offset
+        return UInt32(data[base])
+            | (UInt32(data[base + 1]) << 8)
+            | (UInt32(data[base + 2]) << 16)
+            | (UInt32(data[base + 3]) << 24)
     }
 
     private static func appendUInt16LE(_ value: UInt16, to data: inout Data) {

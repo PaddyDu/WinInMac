@@ -45,6 +45,8 @@ public final class ReconnectStateMachine {
     public private(set) var state: SessionState = .disconnected
     public private(set) var lastConnectedSessionId: UInt32?
     public private(set) var hasEverConnected: Bool = false
+    private var preReconnectSessionId: UInt32?
+    private var awaitingReconnectSessionIdVerification: Bool = false
     private var currentAttempt: Int = 0
     private var isSleeping: Bool = false
 
@@ -53,6 +55,8 @@ public final class ReconnectStateMachine {
     @discardableResult
     public func startConnect() -> ReconnectAction {
         currentAttempt = 0
+        preReconnectSessionId = nil
+        awaitingReconnectSessionIdVerification = false
         state = .connecting
         return .connectImmediately
     }
@@ -66,13 +70,21 @@ public final class ReconnectStateMachine {
         if wasReconnectAttempt {
             if let prev = lastConnectedSessionId, let current = sessionId, prev != 0, current != 0 {
                 notice = (prev == current) ? .restoredOriginalSession : .connectedNewSessionWarning
+                preReconnectSessionId = nil
+                awaitingReconnectSessionIdVerification = false
             } else if usedReconnectCookie {
                 notice = .restoredOriginalSession
+                preReconnectSessionId = lastConnectedSessionId
+                awaitingReconnectSessionIdVerification = (lastConnectedSessionId != nil)
             } else {
                 notice = .connectedNewSessionWarning
+                preReconnectSessionId = lastConnectedSessionId
+                awaitingReconnectSessionIdVerification = (lastConnectedSessionId != nil)
             }
         } else {
             notice = nil
+            preReconnectSessionId = nil
+            awaitingReconnectSessionIdVerification = false
         }
 
         if let sessionId, sessionId != 0 {
@@ -81,6 +93,18 @@ public final class ReconnectStateMachine {
         hasEverConnected = true
         currentAttempt = 0
         state = .connected(displayMode: .native, notice: notice)
+    }
+
+    public func didReceiveSessionId(_ sessionId: UInt32) {
+        guard sessionId != 0 else { return }
+        guard case .connected(let mode, _) = state else { return }
+        if awaitingReconnectSessionIdVerification, let prev = preReconnectSessionId, prev != 0 {
+            let verifiedNotice: SessionNotice = (prev == sessionId) ? .restoredOriginalSession : .connectedNewSessionWarning
+            state = .connected(displayMode: mode, notice: verifiedNotice)
+        }
+        awaitingReconnectSessionIdVerification = false
+        preReconnectSessionId = nil
+        lastConnectedSessionId = sessionId
     }
 
     public func updateDisplayMode(_ mode: DisplayMode) {
@@ -118,6 +142,8 @@ public final class ReconnectStateMachine {
         if isRemoteLogoff {
             currentAttempt = 0
             lastConnectedSessionId = nil
+            preReconnectSessionId = nil
+            awaitingReconnectSessionIdVerification = false
             state = .cannotRecover(reason: "远端会话已被注销或系统已重启，无法恢复原会话。")
             return .cancelPendingWork
         }

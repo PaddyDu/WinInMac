@@ -34,10 +34,37 @@ public enum DockIconComposer {
         }
     }
 
+    @MainActor private static var cachedFallbackSymbols: [String: CGImage] = [:]
+
+    @MainActor
+    public static func preRenderFallbackSymbol(named symbolName: String, pointSize: CGFloat = 140) -> CGImage? {
+        let key = "\(symbolName)#\(Int(pointSize.rounded()))"
+        if let existing = cachedFallbackSymbols[key] {
+            return existing
+        }
+        let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
+        guard let nsSymbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config) else {
+            return nil
+        }
+        let tinted = NSImage(size: nsSymbol.size, flipped: false) { rect in
+            nsSymbol.draw(in: rect)
+            NSColor(calibratedRed: 0.08, green: 0.42, blue: 0.85, alpha: 1.0).set()
+            rect.fill(using: .sourceAtop)
+            return true
+        }
+        guard let cgSymbol = tinted.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return nil
+        }
+        cachedFallbackSymbols[key] = cgSymbol
+        return cgSymbol
+    }
+
     public static func composeAppIconCGImage(
         windowsIcon: CGImage?,
         appKey: String = "",
         fallbackSymbolName: String,
+        preRenderedFallbackSymbol: CGImage? = nil,
         size: Int = 512
     ) -> CGImage? {
         let clampedSize = max(64, size)
@@ -110,7 +137,12 @@ public enum DockIconComposer {
         } else if let preparedWindowsIcon {
             drawEnhancedWindowsIcon(preparedWindowsIcon, in: ctx, tileRect: tileRect, canvasSize: fSize)
         } else {
-            drawFallbackSymbol(named: fallbackSymbolName, in: ctx, tileRect: tileRect)
+            drawFallbackSymbol(
+                named: fallbackSymbolName,
+                preRendered: preRenderedFallbackSymbol,
+                in: ctx,
+                tileRect: tileRect
+            )
         }
 
         // Top inner specular highlight for tactile glass depth
@@ -812,19 +844,37 @@ public enum DockIconComposer {
         return count > 0 ? sum / Double(count) : 0.5
     }
 
-    private static func drawFallbackSymbol(named symbolName: String, in ctx: CGContext, tileRect: CGRect) {
-        let config = NSImage.SymbolConfiguration(pointSize: tileRect.width * 0.34, weight: .medium)
-        guard let nsSymbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
-            .withSymbolConfiguration(config) else {
-            return
+    private static func drawFallbackSymbol(
+        named symbolName: String,
+        preRendered: CGImage?,
+        in ctx: CGContext,
+        tileRect: CGRect
+    ) {
+        let cgSymbol: CGImage?
+        if let preRendered {
+            cgSymbol = preRendered
+        } else if Thread.isMainThread {
+            cgSymbol = MainActor.assumeIsolated {
+                preRenderFallbackSymbol(named: symbolName, pointSize: tileRect.width * 0.34)
+            }
+        } else {
+            cgSymbol = nil
         }
-        let tinted = NSImage(size: nsSymbol.size, flipped: false) { rect in
-            nsSymbol.draw(in: rect)
-            NSColor(calibratedRed: 0.08, green: 0.42, blue: 0.85, alpha: 1.0).set()
-            rect.fill(using: .sourceAtop)
-            return true
-        }
-        guard let cgSymbol = tinted.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+
+        guard let cgSymbol else {
+            let boxSize = tileRect.width * 0.38
+            let boxRect = CGRect(
+                x: tileRect.midX - boxSize / 2,
+                y: tileRect.midY - boxSize / 2,
+                width: boxSize,
+                height: boxSize
+            )
+            let boxPath = CGPath(roundedRect: boxRect, cornerWidth: boxSize * 0.22, cornerHeight: boxSize * 0.22, transform: nil)
+            ctx.saveGState()
+            ctx.setFillColor(CGColor(red: 0.08, green: 0.42, blue: 0.85, alpha: 0.90))
+            ctx.addPath(boxPath)
+            ctx.fillPath()
+            ctx.restoreGState()
             return
         }
         let aspect = cgSymbol.height > 0 ? CGFloat(cgSymbol.width) / CGFloat(cgSymbol.height) : 1.0

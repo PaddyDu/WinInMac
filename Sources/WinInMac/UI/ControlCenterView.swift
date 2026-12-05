@@ -6,38 +6,46 @@ public struct ControlCenterView: View {
     @ObservedObject private var dockBridge = DockProxyHostBridge.shared
 
     @State private var searchText: String = ""
-    @State private var editorTarget: EditorTarget?
-    @State private var remoteAppLauncherProfile: ConnectionProfile?
-    @State private var passwordPromptTarget: PasswordPromptTarget?
+    @State private var activeSheet: ActiveSheet?
+    @State private var pendingSheet: ActiveSheet?
     @State private var deleteCandidate: ConnectionProfile?
     @State private var alertMessage: String?
+    @State private var pendingAlertMessage: String?
 
     private enum PasswordPromptTarget: Identifiable {
         case desktop(ConnectionProfile)
-        case remoteApp(ConnectionProfile, RemoteAppDefinition, Bool)
+        case remoteApp(ConnectionProfile, RemoteAppDefinition, Bool, pid_t?)
 
         var id: String {
             switch self {
             case .desktop(let p): return "desktop-\(p.id.uuidString)"
-            case .remoteApp(let p, let app, _): return "rail-\(p.id.uuidString)-\(app.id.uuidString)"
+            case .remoteApp(let p, let app, _, _): return "rail-\(p.id.uuidString)-\(app.id.uuidString)"
             }
         }
 
         var profile: ConnectionProfile {
             switch self {
-            case .desktop(let p), .remoteApp(let p, _, _): return p
+            case .desktop(let p), .remoteApp(let p, _, _, _): return p
             }
         }
     }
 
-    private enum EditorTarget: Identifiable {
-        case new
-        case edit(ConnectionProfile)
+    private enum ActiveSheet: Identifiable {
+        case newConnection
+        case editConnection(ConnectionProfile)
+        case remoteAppLauncher(ConnectionProfile)
+        case passwordPrompt(PasswordPromptTarget)
 
         var id: String {
             switch self {
-            case .new: return "new"
-            case .edit(let p): return p.id.uuidString
+            case .newConnection:
+                return "new"
+            case .editConnection(let p):
+                return "edit-\(p.id.uuidString)"
+            case .remoteAppLauncher(let p):
+                return "launcher-\(p.id.uuidString)"
+            case .passwordPrompt(let target):
+                return "pwd-\(target.id)"
             }
         }
     }
@@ -74,7 +82,7 @@ public struct ControlCenterView: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
-                    editorTarget = .new
+                    presentSheet(.newConnection)
                 } label: {
                     Label("新增连接", systemImage: "plus")
                 }
@@ -82,60 +90,88 @@ public struct ControlCenterView: View {
                 .help("新增 Windows 连接 (⌘N)")
             }
         }
-        .sheet(item: $editorTarget) { target in
-            switch target {
-            case .new:
+        .sheet(item: $activeSheet, onDismiss: drainPendingModals) { sheet in
+            switch sheet {
+            case .newConnection:
                 ConnectionEditorSheet(existingProfile: nil) { savedProfile, newPassword in
-                    store.add(savedProfile)
-                    persistPasswordIfRequested(profile: savedProfile, password: newPassword)
+                    let finalProfile = persistPasswordIfRequested(
+                        profile: savedProfile,
+                        password: newPassword,
+                        previousSavePassword: false
+                    )
+                    store.add(finalProfile)
                 }
-            case .edit(let profile):
+
+            case .editConnection(let profile):
                 ConnectionEditorSheet(existingProfile: profile) { savedProfile, newPassword in
-                    store.update(savedProfile)
-                    persistPasswordIfRequested(profile: savedProfile, password: newPassword)
-                    windowManager.syncUpdatedProfile(savedProfile, updatedPassword: newPassword)
+                    let latest = store.profiles.first(where: { $0.id == savedProfile.id })
+                    var merged = savedProfile
+                    if let latest {
+                        merged.savedWindowFrame = latest.savedWindowFrame
+                        merged.lastConnectedAt = latest.lastConnectedAt
+                        merged.savedRemoteApps = latest.savedRemoteApps
+                    }
+                    let finalProfile = persistPasswordIfRequested(
+                        profile: merged,
+                        password: newPassword,
+                        previousSavePassword: latest?.savePassword ?? profile.savePassword
+                    )
+                    store.update(finalProfile)
+                    windowManager.syncUpdatedProfile(finalProfile, updatedPassword: newPassword)
                 }
-            }
-        }
-        .sheet(item: $remoteAppLauncherProfile) { profile in
-            RemoteAppLauncherSheet(
-                profile: profile,
-                onLaunch: { updatedProfile, app, rememberInHistory in
-                    if updatedProfile != profile {
+
+            case .remoteAppLauncher(let profile):
+                RemoteAppLauncherSheet(
+                    profile: profile,
+                    onLaunch: { updatedProfile, app, rememberInHistory in
+                        if updatedProfile != profile {
+                            store.update(updatedProfile)
+                            windowManager.syncUpdatedProfile(updatedProfile)
+                        }
+                        startRemoteApp(profile: updatedProfile, app: app, rememberInHistory: rememberInHistory)
+                    },
+                    onProfileChanged: { updatedProfile in
                         store.update(updatedProfile)
                         windowManager.syncUpdatedProfile(updatedProfile)
                     }
-                    startRemoteApp(profile: updatedProfile, app: app, rememberInHistory: rememberInHistory)
-                },
-                onProfileChanged: { updatedProfile in
-                    store.update(updatedProfile)
-                    windowManager.syncUpdatedProfile(updatedProfile)
-                }
-            )
-        }
-        .sheet(item: $passwordPromptTarget) { target in
-            PasswordPromptSheet(profile: target.profile) { enteredPassword, shouldSave in
-                var activeProfile = target.profile
-                if shouldSave {
-                    do {
-                        try KeychainStore.shared.savePassword(enteredPassword, for: activeProfile.id)
-                        activeProfile.savePassword = true
-                        store.update(activeProfile)
-                    } catch {
-                        alertMessage = error.localizedDescription
+                )
+
+            case .passwordPrompt(let target):
+                PasswordPromptSheet(
+                    profile: target.profile,
+                    onSubmit: { enteredPassword, shouldSave in
+                        var activeProfile = target.profile
+                        if shouldSave {
+                            do {
+                                try KeychainStore.shared.savePassword(enteredPassword, for: activeProfile.id)
+                                activeProfile.savePassword = true
+                                store.update(activeProfile)
+                            } catch {
+                                presentAlert(error.localizedDescription)
+                            }
+                        }
+                        switch target {
+                        case .desktop:
+                            openSession(profile: activeProfile, password: enteredPassword)
+                        case .remoteApp(_, let app, let rememberInHistory, _):
+                            openRemoteAppSession(
+                                profile: activeProfile,
+                                password: enteredPassword,
+                                app: app,
+                                rememberInHistory: rememberInHistory
+                            )
+                        }
+                    },
+                    onCancel: {
+                        if case .remoteApp(let profile, let app, _, let proxyPID) = target, let proxyPID {
+                            DockProxyManager.shared.terminateWaitingColdLaunchProxy(
+                                profileID: profile.id,
+                                appKey: app.stableAppKey,
+                                pid: proxyPID
+                            )
+                        }
                     }
-                }
-                switch target {
-                case .desktop:
-                    openSession(profile: activeProfile, password: enteredPassword)
-                case .remoteApp(_, let app, let rememberInHistory):
-                    openRemoteAppSession(
-                        profile: activeProfile,
-                        password: enteredPassword,
-                        app: app,
-                        rememberInHistory: rememberInHistory
-                    )
-                }
+                )
             }
         }
         .alert("删除连接「\(deleteCandidate?.displayName ?? "")」？", isPresented: Binding(
@@ -145,14 +181,14 @@ public struct ControlCenterView: View {
             if deleteCandidate?.savePassword == true {
                 Button("删除连接与保存密码", role: .destructive) {
                     if let target = deleteCandidate {
-                        windowManager.closeWindow(for: target.id)
+                        windowManager.closeWindow(for: target.id, captureThumbnail: false)
                         store.delete(target, deleteSavedPassword: true)
                     }
                     deleteCandidate = nil
                 }
                 Button("仅删除连接") {
                     if let target = deleteCandidate {
-                        windowManager.closeWindow(for: target.id)
+                        windowManager.closeWindow(for: target.id, captureThumbnail: false)
                         store.delete(target, deleteSavedPassword: false)
                     }
                     deleteCandidate = nil
@@ -160,7 +196,7 @@ public struct ControlCenterView: View {
             } else {
                 Button("删除", role: .destructive) {
                     if let target = deleteCandidate {
-                        windowManager.closeWindow(for: target.id)
+                        windowManager.closeWindow(for: target.id, captureThumbnail: false)
                         store.delete(target, deleteSavedPassword: true)
                     }
                     deleteCandidate = nil
@@ -182,17 +218,22 @@ public struct ControlCenterView: View {
         } message: {
             Text(alertMessage ?? "")
         }
-        .onChange(of: store.lastError) { _, newError in
+        .onChange(of: alertMessage) { _, next in
+            if next == nil {
+                drainPendingModals()
+            }
+        }
+        .onChange(of: store.lastError, initial: true) { _, newError in
             guard let newError, !newError.isEmpty else { return }
-            alertMessage = newError
+            presentAlert(newError)
             store.lastError = nil
         }
         .onAppear {
             DockProxyHostBridge.shared.configure(store: store, windowManager: windowManager)
         }
-        .onChange(of: dockBridge.pendingPasswordLaunch) { _, request in
+        .onChange(of: dockBridge.pendingPasswordLaunch, initial: true) { _, request in
             guard let request else { return }
-            passwordPromptTarget = .remoteApp(request.profile, request.app, true)
+            presentSheet(.passwordPrompt(.remoteApp(request.profile, request.app, true, request.proxyPID)))
             dockBridge.pendingPasswordLaunch = nil
         }
     }
@@ -214,7 +255,7 @@ public struct ControlCenterView: View {
             }
 
             Button {
-                editorTarget = .new
+                presentSheet(.newConnection)
             } label: {
                 Label("新增 Windows 连接", systemImage: "plus")
                     .padding(.horizontal, 10)
@@ -240,9 +281,9 @@ public struct ControlCenterView: View {
                     isHero: true,
                     onPrimaryAction: { handlePrimaryCardAction(for: singleProfile) },
                     onPreviewTap: { handlePreviewTap(for: singleProfile) },
-                    onLaunchRemoteApp: { remoteAppLauncherProfile = singleProfile },
+                    onLaunchRemoteApp: { presentSheet(.remoteAppLauncher(singleProfile)) },
                     onDisconnect: { windowManager.disconnect(for: singleProfile.id) },
-                    onEdit: { editorTarget = .edit(singleProfile) },
+                    onEdit: { presentSheet(.editConnection(singleProfile)) },
                     onDelete: { deleteCandidate = singleProfile }
                 )
                 .frame(maxWidth: 540)
@@ -330,9 +371,9 @@ public struct ControlCenterView: View {
                                     isHero: false,
                                     onPrimaryAction: { handlePrimaryCardAction(for: profile) },
                                     onPreviewTap: { handlePreviewTap(for: profile) },
-                                    onLaunchRemoteApp: { remoteAppLauncherProfile = profile },
+                                    onLaunchRemoteApp: { presentSheet(.remoteAppLauncher(profile)) },
                                     onDisconnect: { windowManager.disconnect(for: profile.id) },
-                                    onEdit: { editorTarget = .edit(profile) },
+                                    onEdit: { presentSheet(.editConnection(profile)) },
                                     onDelete: { deleteCandidate = profile }
                                 )
                             }
@@ -363,7 +404,7 @@ public struct ControlCenterView: View {
             _ = windowManager.focusDesktop(for: profile.id)
         case .remoteApp:
             if !windowManager.focusRemoteApp(for: profile.id) {
-                remoteAppLauncherProfile = profile
+                presentSheet(.remoteAppLauncher(profile))
             }
         }
     }
@@ -393,10 +434,10 @@ public struct ControlCenterView: View {
                     return
                 }
             } catch {
-                alertMessage = error.localizedDescription
+                AppLogger.security.error("Failed to load password from keychain: \(error.localizedDescription, privacy: .public)")
             }
         }
-        passwordPromptTarget = .desktop(profile)
+        presentSheet(.passwordPrompt(.desktop(profile)))
     }
 
     private func startRemoteApp(profile: ConnectionProfile, app: RemoteAppDefinition, rememberInHistory: Bool) {
@@ -419,10 +460,50 @@ public struct ControlCenterView: View {
                     return
                 }
             } catch {
-                alertMessage = error.localizedDescription
+                AppLogger.security.error("Failed to load password from keychain: \(error.localizedDescription, privacy: .public)")
             }
         }
-        passwordPromptTarget = .remoteApp(profile, app, rememberInHistory)
+        presentSheet(.passwordPrompt(.remoteApp(profile, app, rememberInHistory, nil)))
+    }
+
+    private func presentSheet(_ sheet: ActiveSheet) {
+        if activeSheet?.id == sheet.id || pendingSheet?.id == sheet.id {
+            return
+        }
+        if activeSheet == nil && alertMessage == nil {
+            activeSheet = sheet
+        } else {
+            if case .passwordPrompt(.remoteApp(let p, let app, _, let oldPID)) = pendingSheet,
+               let oldPID {
+                DockProxyManager.shared.terminateWaitingColdLaunchProxy(
+                    profileID: p.id,
+                    appKey: app.stableAppKey,
+                    pid: oldPID
+                )
+            }
+            pendingSheet = sheet
+        }
+    }
+
+    private func presentAlert(_ message: String) {
+        if activeSheet == nil && alertMessage == nil {
+            alertMessage = message
+        } else {
+            pendingAlertMessage = message
+        }
+    }
+
+    private func drainPendingModals() {
+        guard activeSheet == nil, alertMessage == nil else { return }
+        if let nextAlert = pendingAlertMessage {
+            pendingAlertMessage = nil
+            alertMessage = nextAlert
+            return
+        }
+        if let nextSheet = pendingSheet {
+            pendingSheet = nil
+            activeSheet = nextSheet
+        }
     }
 
     private func openSession(profile: ConnectionProfile, password: String) {
@@ -447,13 +528,19 @@ public struct ControlCenterView: View {
         }
     }
 
-    private func persistPasswordIfRequested(profile: ConnectionProfile, password: String?) {
+    private func persistPasswordIfRequested(
+        profile: ConnectionProfile,
+        password: String?,
+        previousSavePassword: Bool
+    ) -> ConnectionProfile {
+        var result = profile
         if profile.savePassword {
             if let password, !password.isEmpty {
                 do {
                     try KeychainStore.shared.savePassword(password, for: profile.id)
                 } catch {
-                    alertMessage = error.localizedDescription
+                    result.savePassword = previousSavePassword
+                    presentAlert(error.localizedDescription)
                 }
             }
         } else {
@@ -461,9 +548,10 @@ public struct ControlCenterView: View {
                 try KeychainStore.shared.deletePassword(for: profile.id)
             } catch {
                 AppLogger.security.error("Failed to delete password from keychain: \(error.localizedDescription, privacy: .public)")
-                alertMessage = error.localizedDescription
+                presentAlert(error.localizedDescription)
             }
         }
+        return result
     }
 }
 

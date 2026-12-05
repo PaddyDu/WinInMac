@@ -19,6 +19,7 @@ public struct PasswordPromptSheet: View {
         self.profile = profile
         self.onSubmit = onSubmit
         self.onCancel = onCancel
+        _rememberInKeychain = State(initialValue: profile.savePassword)
     }
 
     public var body: some View {

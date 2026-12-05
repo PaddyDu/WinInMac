@@ -23,13 +23,6 @@ private final class CertDecisionGate: @unchecked Sendable {
     private var result: UInt32 = 0
     private var isCancelled: Bool = false
 
-    func resetForNewSession() {
-        lock.lock()
-        isCancelled = false
-        result = 0
-        lock.unlock()
-    }
-
     func waitForDecision(onPrompt: @escaping @MainActor @Sendable () -> Void) -> UInt32 {
         lock.lock()
         if isCancelled {
@@ -48,7 +41,9 @@ private final class CertDecisionGate: @unchecked Sendable {
 
         lock.lock()
         let finalResult = isCancelled ? 0 : result
-        semaphore = nil
+        if semaphore === sem {
+            semaphore = nil
+        }
         lock.unlock()
         return finalResult
     }
@@ -57,6 +52,7 @@ private final class CertDecisionGate: @unchecked Sendable {
         lock.lock()
         result = accepted ? 1 : 0
         let sem = semaphore
+        semaphore = nil
         lock.unlock()
         sem?.signal()
     }
@@ -66,6 +62,7 @@ private final class CertDecisionGate: @unchecked Sendable {
         isCancelled = true
         result = 0
         let sem = semaphore
+        semaphore = nil
         lock.unlock()
         sem?.signal()
     }
@@ -74,10 +71,41 @@ private final class CertDecisionGate: @unchecked Sendable {
 private final class CallbackProxy: @unchecked Sendable {
     weak var controller: RDPSessionController?
     let generation: UInt64
+    let certGate = CertDecisionGate()
 
     init(controller: RDPSessionController, generation: UInt64) {
         self.controller = controller
         self.generation = generation
+    }
+}
+
+private final class MainCleanupBox: @unchecked Sendable {
+    let reconnectTimer: Timer?
+    let clipboardPollTimer: Timer?
+    let sleepObserver: NSObjectProtocol?
+    let wakeObserver: NSObjectProtocol?
+
+    init(
+        reconnectTimer: Timer?,
+        clipboardPollTimer: Timer?,
+        sleepObserver: NSObjectProtocol?,
+        wakeObserver: NSObjectProtocol?
+    ) {
+        self.reconnectTimer = reconnectTimer
+        self.clipboardPollTimer = clipboardPollTimer
+        self.sleepObserver = sleepObserver
+        self.wakeObserver = wakeObserver
+    }
+
+    func cleanupOnMain() {
+        reconnectTimer?.invalidate()
+        clipboardPollTimer?.invalidate()
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
     }
 }
 
@@ -97,6 +125,7 @@ private final class InputDispatcher: @unchecked Sendable {
     private var session: OpaquePointer?
     private var pendingMove: (x: UInt16, y: UInt16)?
     private var moveDrainScheduled = false
+    private var moveGeneration: UInt64 = 0
     private var lastSentMove: (x: UInt16, y: UInt16)?
 
     func attach(session: OpaquePointer?) {
@@ -104,6 +133,7 @@ private final class InputDispatcher: @unchecked Sendable {
         self.session = session
         self.pendingMove = nil
         self.moveDrainScheduled = false
+        self.moveGeneration &+= 1
         self.lastSentMove = nil
         lock.unlock()
     }
@@ -113,6 +143,7 @@ private final class InputDispatcher: @unchecked Sendable {
         self.session = nil
         self.pendingMove = nil
         self.moveDrainScheduled = false
+        self.moveGeneration &+= 1
         self.lastSentMove = nil
         lock.unlock()
         queue.sync {}
@@ -130,17 +161,21 @@ private final class InputDispatcher: @unchecked Sendable {
             return
         }
         moveDrainScheduled = true
+        let expectedGen = moveGeneration
         lock.unlock()
 
         queue.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
             let activeSession = self.session
-            let target = self.pendingMove
-            self.pendingMove = nil
-            self.moveDrainScheduled = false
+            let isCurrent = self.moveGeneration == expectedGen
+            let target = isCurrent ? self.pendingMove : nil
+            if isCurrent {
+                self.pendingMove = nil
+                self.moveDrainScheduled = false
+            }
             let shouldSend: Bool
-            if let target, self.lastSentMove.map({ $0 != target }) ?? true {
+            if isCurrent, let target, self.lastSentMove.map({ $0 != target }) ?? true {
                 self.lastSentMove = target
                 shouldSend = true
             } else {
@@ -161,6 +196,8 @@ private final class InputDispatcher: @unchecked Sendable {
             return
         }
         pendingMove = nil
+        moveDrainScheduled = false
+        moveGeneration &+= 1
         lastSentMove = (x, y)
         lock.unlock()
 
@@ -395,7 +432,7 @@ public final class RDPSessionController: ObservableObject {
 
     // Certificate prompt & worker-thread framebuffer/input synchronization
     private var awaitingCertResolution: Bool = false
-    private nonisolated let certGate = CertDecisionGate()
+    private var activeCertGate: CertDecisionGate?
     private nonisolated let frameTargetBox = FrameTargetBox()
     private nonisolated let inputDispatcher = InputDispatcher()
 
@@ -413,17 +450,9 @@ public final class RDPSessionController: ObservableObject {
     }
 
     deinit {
-        if let sleepObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
-        }
-        if let wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
-        }
         pathMonitor?.cancel()
-        reconnectTimer?.invalidate()
         wakeConnectWorkItem?.cancel()
         noticeDismissWorkItem?.cancel()
-        clipboardPollTimer?.invalidate()
         activeClipboardEnumerationTask?.cancel()
         activeClipboardImageTask?.cancel()
         activeFileTransferTask?.cancel()
@@ -434,18 +463,39 @@ public final class RDPSessionController: ObservableObject {
             req.timeoutWorkItem.cancel()
             req.continuation.resume(returning: nil)
         }
-        certGate.cancelAll()
-        frameTargetBox.clearSession()
-        inputDispatcher.detachAndDrain()
-        if let session = rdpSession {
-            let box = SessionDestroyBox(session: session, proxy: activeCallbackProxy)
-            rdpSession = nil
-            activeCallbackProxy = nil
-            DispatchQueue.global(qos: .userInitiated).async {
-                withExtendedLifetime(box.proxy) {
-                    wim_rdp_session_destroy(box.session)
+        activeCertGate?.cancelAll()
+        activeCallbackProxy?.certGate.cancelAll()
+
+        let mainBox = MainCleanupBox(
+            reconnectTimer: reconnectTimer,
+            clipboardPollTimer: clipboardPollTimer,
+            sleepObserver: sleepObserver,
+            wakeObserver: wakeObserver
+        )
+        let frameBox = frameTargetBox
+        let dispatcher = inputDispatcher
+        let proxy = activeCallbackProxy
+        let destroyBox = rdpSession.map { SessionDestroyBox(session: $0, proxy: proxy) }
+        rdpSession = nil
+        activeCallbackProxy = nil
+
+        let finishTeardown: @Sendable () -> Void = {
+            mainBox.cleanupOnMain()
+            frameBox.clearSession()
+            dispatcher.detachAndDrain()
+            if let destroyBox {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    withExtendedLifetime(destroyBox.proxy) {
+                        wim_rdp_session_destroy(destroyBox.session)
+                    }
                 }
             }
+        }
+
+        if Thread.isMainThread {
+            finishTeardown()
+        } else {
+            DispatchQueue.main.async(execute: finishTeardown)
         }
     }
 
@@ -479,7 +529,7 @@ public final class RDPSessionController: ObservableObject {
     }
 
     public func startFreshConnection() {
-        if profile.savePassword && !lastFailureWasAuth,
+        if activePassword.isEmpty && profile.savePassword && !lastFailureWasAuth,
            let saved = try? KeychainStore.shared.loadPassword(for: profile.id),
            !saved.isEmpty {
             activePassword = saved
@@ -508,7 +558,7 @@ public final class RDPSessionController: ObservableObject {
     }
 
     public func reconnectNow() {
-        if profile.savePassword && !lastFailureWasAuth,
+        if activePassword.isEmpty && profile.savePassword && !lastFailureWasAuth,
            let saved = try? KeychainStore.shared.loadPassword(for: profile.id),
            !saved.isEmpty {
             activePassword = saved
@@ -550,8 +600,13 @@ public final class RDPSessionController: ObservableObject {
         teardownRDPSession()
     }
 
-    public func disconnectUserInitiated(onTeardownComplete: (@MainActor @Sendable () -> Void)? = nil) {
-        captureThumbnailIfConnected(force: true)
+    public func disconnectUserInitiated(
+        captureThumbnail: Bool = true,
+        onTeardownComplete: (@MainActor @Sendable () -> Void)? = nil
+    ) {
+        if captureThumbnail {
+            captureThumbnailIfConnected(force: true)
+        }
         userInitiatedDisconnect = true
         reconnectTimer?.invalidate()
         reconnectTimer = nil
@@ -692,7 +747,9 @@ public final class RDPSessionController: ObservableObject {
             )
         }
         pendingCertificateChallenge = nil
-        certGate.resolve(accepted: trustAndSave)
+        let gate = activeCertGate
+        activeCertGate = nil
+        gate?.resolve(accepted: trustAndSave)
     }
 
     public func cancelPendingCertificateChallengeIfNeeded() {
@@ -700,7 +757,9 @@ public final class RDPSessionController: ObservableObject {
             resolveCertificateChallenge(trustAndSave: false)
         } else if awaitingCertResolution {
             awaitingCertResolution = false
-            certGate.resolve(accepted: false)
+            let gate = activeCertGate
+            activeCertGate = nil
+            gate?.resolve(accepted: false)
         }
     }
 
@@ -836,7 +895,7 @@ public final class RDPSessionController: ObservableObject {
         }
 
         let itemCount = localURLs.count
-        activeClipboardEnumerationTask?.cancel()
+        cancelPendingFileTransfers()
         let expectedGen = sessionGeneration
         activeClipboardEnumerationTask = Task { [weak self] in
             let entries = await Task.detached(priority: .userInitiated) {
@@ -987,7 +1046,7 @@ public final class RDPSessionController: ObservableObject {
             }
             lastInjectedFromWindowsFilePaths = nil
 
-            activeClipboardEnumerationTask?.cancel()
+            cancelPendingFileTransfers()
             let expectedGen = sessionGeneration
             activeClipboardEnumerationTask = Task { [weak self] in
                 let entries = await Task.detached(priority: .userInitiated) {
@@ -1019,6 +1078,7 @@ public final class RDPSessionController: ObservableObject {
             }
             lastInjectedFromWindowsText = nil
 
+            cancelPendingFileTransfers()
             guard let utf16Data = ClipboardTextCodec.encodeForWindowsIfWithinLimit(text) else {
                 AppLogger.clipboard.notice("Skipped outgoing clipboard text exceeding size limit")
                 return
@@ -1043,7 +1103,7 @@ public final class RDPSessionController: ObservableObject {
             return
         }
 
-        activeClipboardImageTask?.cancel()
+        cancelPendingFileTransfers()
         let expectedGen = sessionGeneration
         activeClipboardImageTask = Task { [weak self] in
             let encoded = await Task.detached(priority: .userInitiated) {
@@ -1129,8 +1189,22 @@ public final class RDPSessionController: ObservableObject {
 
     private func beginRDPSession(usingReconnectCookie: Bool) {
         teardownRDPSession()
-        certGate.resetForNewSession()
         clipboardReadyReceived = false
+        currentSessionId = nil
+
+        let trimmedHost = profile.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty, (1...65535).contains(profile.port) else {
+            let action = stateMachine.didDisconnect(
+                userInitiated: false,
+                isRemoteLogoff: false,
+                isAuthFailure: false,
+                isCertRejected: false,
+                errorMessage: "主机地址或端口配置无效。"
+            )
+            syncStateFromMachine()
+            executeReconnectAction(action)
+            return
+        }
 
         sessionGeneration &+= 1
         let expectedGen = sessionGeneration
@@ -1208,7 +1282,9 @@ public final class RDPSessionController: ObservableObject {
                 subject: subject.map { String(cString: $0) } ?? "",
                 issuer: issuer.map { String(cString: $0) } ?? "",
                 fingerprint: fp.map { String(cString: $0) } ?? "",
-                changedFromOldFingerprint: nil
+                changedFromOldFingerprint: nil,
+                gate: proxy.certGate,
+                generation: proxy.generation
             )
         }
         callbacks.onVerifyChangedCertificate = { userData, host, port, cn, subject, issuer, newFp, _, _, oldFp, _ in
@@ -1222,7 +1298,9 @@ public final class RDPSessionController: ObservableObject {
                 subject: subject.map { String(cString: $0) } ?? "",
                 issuer: issuer.map { String(cString: $0) } ?? "",
                 fingerprint: newFp.map { String(cString: $0) } ?? "",
-                changedFromOldFingerprint: oldFp.map { String(cString: $0) } ?? ""
+                changedFromOldFingerprint: oldFp.map { String(cString: $0) } ?? "",
+                gate: proxy.certGate,
+                generation: proxy.generation
             )
         }
         callbacks.onClipboardDataReceived = { userData, dataPtr, byteLength in
@@ -1481,7 +1559,7 @@ public final class RDPSessionController: ObservableObject {
             ? ""
             : Self.sanitizedDriveShareName(for: validSharedPath)
 
-        let createdSession: OpaquePointer? = profile.host.withCString { hostC in
+        let createdSession: OpaquePointer? = trimmedHost.withCString { hostC in
             parsed.user.withCString { userC in
                 activePassword.withCString { passC in
                     parsed.domain.withCString { domainC in
@@ -1528,7 +1606,7 @@ public final class RDPSessionController: ObservableObject {
         }
 
         guard let createdSession else {
-            _ = stateMachine.didDisconnect(
+            let action = stateMachine.didDisconnect(
                 userInitiated: false,
                 isRemoteLogoff: false,
                 isAuthFailure: false,
@@ -1536,6 +1614,7 @@ public final class RDPSessionController: ObservableObject {
                 errorMessage: "初始化 RDP 会话失败"
             )
             syncStateFromMachine()
+            executeReconnectAction(action)
             return
         }
 
@@ -1544,7 +1623,7 @@ public final class RDPSessionController: ObservableObject {
         desktopView?.attachSession(createdSession)
         if !wim_rdp_connect(createdSession) {
             teardownRDPSession()
-            _ = stateMachine.didDisconnect(
+            let action = stateMachine.didDisconnect(
                 userInitiated: false,
                 isRemoteLogoff: false,
                 isAuthFailure: false,
@@ -1552,6 +1631,7 @@ public final class RDPSessionController: ObservableObject {
                 errorMessage: "启动连接线程失败"
             )
             syncStateFromMachine()
+            executeReconnectAction(action)
         }
     }
 
@@ -1571,7 +1651,9 @@ public final class RDPSessionController: ObservableObject {
         onRailWindowsUpdated?([:])
         pendingCertificateChallenge = nil
         awaitingCertResolution = false
-        certGate.cancelAll()
+        activeCertGate?.cancelAll()
+        activeCertGate = nil
+        activeCallbackProxy?.certGate.cancelAll()
         inputDispatcher.detachAndDrain()
         desktopView?.attachSession(nil)
         if let session = rdpSession {
@@ -1680,6 +1762,9 @@ public final class RDPSessionController: ObservableObject {
     private func handleSessionInfo(sessionId: UInt32, hasCookie: Bool, logonId: UInt32, randomBits: [UInt8]?) {
         if sessionId != 0 {
             currentSessionId = sessionId
+            stateMachine.didReceiveSessionId(sessionId)
+            syncStateFromMachine()
+            scheduleAutoDismissForRestoredNotice()
         }
         if hasCookie, let randomBits, randomBits.count == 16 {
             hasReconnectCookie = true
@@ -1738,6 +1823,7 @@ public final class RDPSessionController: ObservableObject {
     private func handleClipboardDataFromWindows(_ utf16Data: Data) {
         guard profile.clipboardEnabled, sessionState.isConnected else { return }
         guard let decoded = ClipboardTextCodec.decodeFromWindows(utf16Data) else { return }
+        cancelPendingFileTransfers()
 
         AppLogger.clipboard.info("Applied remote clipboard text (bytes=\(utf16Data.count, privacy: .public))")
         lastInjectedFromWindowsFilePaths = nil
@@ -1751,7 +1837,7 @@ public final class RDPSessionController: ObservableObject {
 
     private func handleClipboardImageFromWindows(_ rawData: Data, isPng: Bool) {
         guard profile.clipboardEnabled, sessionState.isConnected else { return }
-        activeClipboardImageTask?.cancel()
+        cancelPendingFileTransfers()
         let expectedGen = sessionGeneration
 
         activeClipboardImageTask = Task { [weak self] in
@@ -1849,16 +1935,19 @@ public final class RDPSessionController: ObservableObject {
                 let fileSize: UInt64
                 if item.entry.hasFileSize {
                     fileSize = item.entry.fileSize
-                } else if let queried = await self.requestRemoteFileSize(
-                    session: activeSession,
-                    listIndex: item.entry.listIndex,
-                    clipDataId: clipDataId,
-                    locked: locked
-                ) {
-                    fileSize = queried
                 } else {
-                    self.showClipboardStatus("读取远端文件大小失败")
-                    return
+                    let queried = await self.requestRemoteFileSize(
+                        session: activeSession,
+                        listIndex: item.entry.listIndex,
+                        clipDataId: clipDataId,
+                        locked: locked
+                    )
+                    if Task.isCancelled || self.sessionGeneration != expectedGen { return }
+                    guard let queried else {
+                        self.showClipboardStatus("读取远端文件大小失败")
+                        return
+                    }
+                    fileSize = queried
                 }
                 resolvedSizes[item.entry.listIndex] = fileSize
                 guard let nextTotal = ClipboardFileHelper.accumulateByteCount(totalBytes, adding: fileSize) else {
@@ -1935,17 +2024,21 @@ public final class RDPSessionController: ObservableObject {
                         }
                         let remaining = expectedSize - offset
                         let reqLen = UInt32(min(UInt64(chunkSize), remaining))
-                        guard let chunk = await self.requestRemoteFileRange(
+                        let chunk = await self.requestRemoteFileRange(
                             session: activeSession,
                             listIndex: item.entry.listIndex,
                             offset: offset,
                             length: reqLen,
                             clipDataId: clipDataId,
                             locked: locked
-                        ),
-                        !chunk.isEmpty,
-                        UInt64(chunk.count) <= remaining,
-                        let nextTransferred = ClipboardFileHelper.accumulateByteCount(transferredBytes, adding: UInt64(chunk.count)) else {
+                        )
+                        if Task.isCancelled || self.sessionGeneration != expectedGen {
+                            return (true, false)
+                        }
+                        guard let chunk,
+                              !chunk.isEmpty,
+                              UInt64(chunk.count) <= remaining,
+                              let nextTransferred = ClipboardFileHelper.accumulateByteCount(transferredBytes, adding: UInt64(chunk.count)) else {
                             return (false, true)
                         }
                         do {
@@ -2102,7 +2195,9 @@ public final class RDPSessionController: ObservableObject {
         subject: String,
         issuer: String,
         fingerprint: String,
-        changedFromOldFingerprint: String?
+        changedFromOldFingerprint: String?,
+        gate: CertDecisionGate,
+        generation: UInt64
     ) -> UInt32 {
         let trimmedFingerprint = fingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedFingerprint.isEmpty else { return 0 }
@@ -2139,8 +2234,12 @@ public final class RDPSessionController: ObservableObject {
             )
         }
 
-        return certGate.waitForDecision { [weak self] in
-            guard let self else { return }
+        return gate.waitForDecision { [weak self] in
+            guard let self, self.sessionGeneration == generation else {
+                gate.cancelAll()
+                return
+            }
+            self.activeCertGate = gate
             self.awaitingCertResolution = true
             self.pendingCertificateChallenge = challenge
         }

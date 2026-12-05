@@ -85,5 +85,23 @@ final class RailCoordinateMapperTests: XCTestCase {
         XCTAssertEqual(uv.origin.y, 0.0, accuracy: 0.0001)
         XCTAssertEqual(uv.size.x, 1.0, accuracy: 0.0001)
         XCTAssertEqual(uv.size.y, 1.0, accuracy: 0.0001)
+
+        // remotePoint must use the clamped rect so top-left maps to (0, 0) rather than negative DWM shadow
+        let topLeft = RailCoordinateMapper.remotePoint(
+            fromLocalViewPoint: CGPoint(x: 0, y: 900),
+            viewSize: CGSize(width: 1440, height: 900),
+            remoteWindowRect: maximizedDwmRect,
+            remoteDesktopSize: desktopSize
+        )
+        XCTAssertEqual(topLeft?.x, 0)
+        XCTAssertEqual(topLeft?.y, 0)
+
+        let completelyOffscreen = RailCoordinateMapper.remotePoint(
+            fromLocalViewPoint: CGPoint(x: 10, y: 10),
+            viewSize: CGSize(width: 200, height: 100),
+            remoteWindowRect: CGRect(x: -32000, y: -32000, width: 160, height: 28),
+            remoteDesktopSize: desktopSize
+        )
+        XCTAssertNil(completelyOffscreen)
     }
 }

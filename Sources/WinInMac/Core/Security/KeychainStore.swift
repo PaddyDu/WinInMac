@@ -55,6 +55,13 @@ public final class KeychainStore: KeychainStoring, @unchecked Sendable {
         insertQuery[kSecValueData as String] = data
         insertQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let addStatus = SecItemAdd(insertQuery as CFDictionary, nil)
+        if addStatus == errSecDuplicateItem {
+            let retryStatus = SecItemUpdate(query as CFDictionary, attributesToUpdate as CFDictionary)
+            guard retryStatus == errSecSuccess else {
+                throw KeychainError.unexpectedStatus(retryStatus)
+            }
+            return
+        }
         guard addStatus == errSecSuccess else {
             throw KeychainError.unexpectedStatus(addStatus)
         }
