@@ -50,7 +50,7 @@ private final class CertDecisionGate: @unchecked Sendable {
 
     func resolve(accepted: Bool) {
         lock.lock()
-        result = accepted ? 1 : 0
+        result = accepted ? 2 : 0
         let sem = semaphore
         semaphore = nil
         lock.unlock()
@@ -123,6 +123,8 @@ private final class InputDispatcher: @unchecked Sendable {
     private let queue = DispatchQueue(label: "io.github.wininmac.input", qos: .userInteractive)
     private let lock = NSLock()
     private var session: OpaquePointer?
+    private var sessionGeneration: UInt64 = 0
+    private var acceptNewEvents = false
     private var pendingMove: (x: UInt16, y: UInt16)?
     private var moveDrainScheduled = false
     private var moveGeneration: UInt64 = 0
@@ -130,7 +132,9 @@ private final class InputDispatcher: @unchecked Sendable {
 
     func attach(session: OpaquePointer?) {
         lock.lock()
+        self.sessionGeneration &+= 1
         self.session = session
+        self.acceptNewEvents = session != nil
         self.pendingMove = nil
         self.moveDrainScheduled = false
         self.moveGeneration &+= 1
@@ -138,20 +142,44 @@ private final class InputDispatcher: @unchecked Sendable {
         lock.unlock()
     }
 
-    func detachAndDrain() {
+    func detachImmediately() {
         lock.lock()
+        self.sessionGeneration &+= 1
         self.session = nil
+        self.acceptNewEvents = false
         self.pendingMove = nil
         self.moveDrainScheduled = false
         self.moveGeneration &+= 1
         self.lastSentMove = nil
         lock.unlock()
+    }
+
+    func enqueueDetach() {
+        lock.lock()
+        let expectedSessionGen = self.sessionGeneration
+        self.acceptNewEvents = false
+        self.pendingMove = nil
+        self.moveDrainScheduled = false
+        self.moveGeneration &+= 1
+        self.lastSentMove = nil
+        lock.unlock()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            if self.sessionGeneration == expectedSessionGen {
+                self.session = nil
+            }
+            self.lock.unlock()
+        }
+    }
+
+    func drainSync() {
         queue.sync {}
     }
 
     func enqueueMouseMove(x: UInt16, y: UInt16) {
         lock.lock()
-        guard session != nil else {
+        guard acceptNewEvents, session != nil else {
             lock.unlock()
             return
         }
@@ -162,13 +190,15 @@ private final class InputDispatcher: @unchecked Sendable {
         }
         moveDrainScheduled = true
         let expectedGen = moveGeneration
+        let expectedSessionGen = sessionGeneration
         lock.unlock()
 
         queue.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let activeSession = self.session
-            let isCurrent = self.moveGeneration == expectedGen
+            let isSameSession = self.sessionGeneration == expectedSessionGen
+            let activeSession = isSameSession ? self.session : nil
+            let isCurrent = isSameSession && self.moveGeneration == expectedGen
             let target = isCurrent ? self.pendingMove : nil
             if isCurrent {
                 self.pendingMove = nil
@@ -191,10 +221,11 @@ private final class InputDispatcher: @unchecked Sendable {
 
     func enqueueMouse(flags: UInt16, x: UInt16, y: UInt16) {
         lock.lock()
-        guard session != nil else {
+        guard acceptNewEvents, session != nil else {
             lock.unlock()
             return
         }
+        let expectedSessionGen = sessionGeneration
         pendingMove = nil
         moveDrainScheduled = false
         moveGeneration &+= 1
@@ -204,7 +235,7 @@ private final class InputDispatcher: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let activeSession = self.session
+            let activeSession = (self.sessionGeneration == expectedSessionGen) ? self.session : nil
             self.lock.unlock()
             if let activeSession {
                 _ = wim_rdp_send_mouse(activeSession, flags, x, y)
@@ -214,16 +245,17 @@ private final class InputDispatcher: @unchecked Sendable {
 
     func enqueueExtendedMouse(flags: UInt16, x: UInt16, y: UInt16) {
         lock.lock()
-        guard session != nil else {
+        guard acceptNewEvents, session != nil else {
             lock.unlock()
             return
         }
+        let expectedSessionGen = sessionGeneration
         lock.unlock()
 
         queue.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let activeSession = self.session
+            let activeSession = (self.sessionGeneration == expectedSessionGen) ? self.session : nil
             self.lock.unlock()
             if let activeSession {
                 _ = wim_rdp_send_extended_mouse(activeSession, flags, x, y)
@@ -233,16 +265,17 @@ private final class InputDispatcher: @unchecked Sendable {
 
     func enqueueWheel(flags: UInt16, x: UInt16, y: UInt16) {
         lock.lock()
-        guard session != nil else {
+        guard acceptNewEvents, session != nil else {
             lock.unlock()
             return
         }
+        let expectedSessionGen = sessionGeneration
         lock.unlock()
 
         queue.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let activeSession = self.session
+            let activeSession = (self.sessionGeneration == expectedSessionGen) ? self.session : nil
             self.lock.unlock()
             if let activeSession {
                 _ = wim_rdp_send_wheel(activeSession, flags, x, y)
@@ -253,16 +286,17 @@ private final class InputDispatcher: @unchecked Sendable {
     func enqueueScancodes(_ events: [RDPKeyEvent]) {
         guard !events.isEmpty else { return }
         lock.lock()
-        guard session != nil else {
+        guard acceptNewEvents, session != nil else {
             lock.unlock()
             return
         }
+        let expectedSessionGen = sessionGeneration
         lock.unlock()
 
         queue.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let activeSession = self.session
+            let activeSession = (self.sessionGeneration == expectedSessionGen) ? self.session : nil
             self.lock.unlock()
             guard let activeSession else { return }
             for event in events {
@@ -273,16 +307,17 @@ private final class InputDispatcher: @unchecked Sendable {
 
     func enqueueFocusIn(toggleFlags: UInt16) {
         lock.lock()
-        guard session != nil else {
+        guard acceptNewEvents, session != nil else {
             lock.unlock()
             return
         }
+        let expectedSessionGen = sessionGeneration
         lock.unlock()
 
         queue.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let activeSession = self.session
+            let activeSession = (self.sessionGeneration == expectedSessionGen) ? self.session : nil
             self.lock.unlock()
             if let activeSession {
                 _ = wim_rdp_send_focus_in(activeSession, toggleFlags)
@@ -366,18 +401,21 @@ public final class RDPSessionController: ObservableObject {
     public var onRailExecResult: ((UInt16, UInt32, String) -> Void)?
     public var onRailShortcutMappingChanged: ((Bool) -> Void)?
     public var onRailCursorUpdated: ((RemoteCursorState) -> Void)?
+    public var onRailCapsLockSynced: ((Bool) -> Void)?
+    public var liveDisplayMetricsProvider: (() -> (logicalSize: CGSize, backingScale: CGFloat)?)?
 
     public var activeRDPSessionPointer: OpaquePointer? {
         rdpSession
     }
 
     public var inMemoryPasswordForModeSwitch: String? {
-        activePassword.isEmpty ? nil : activePassword
+        (activePassword.isEmpty || lastFailureWasAuth) ? nil : activePassword
     }
 
     private let stateMachine = ReconnectStateMachine()
     private let trustStore: CertificateTrustStore
     private let railIconCache = RailIconCache()
+    private let clipboardFileIOQueue = DispatchQueue(label: "io.github.wininmac.clipboard.fileio", qos: .utility)
     private let onProfileUpdated: (ConnectionProfile) -> Void
     private var lastThumbnailCaptureAt: Date = .distantPast
 
@@ -396,6 +434,8 @@ public final class RDPSessionController: ObservableObject {
 
     private var desiredLogicalSize: CGSize = CGSize(width: 1440, height: 900)
     private var desiredBackingScale: CGFloat = 2.0
+    private var appliedDesktopScaleFactor: Int = 100
+    private var lastSentClampedLayout: DesktopDisplayPolicy.ClampedMonitorLayout?
     private var resizeDebounceWorkItem: DispatchWorkItem?
     private var resizeWatchdogWorkItem: DispatchWorkItem?
     private var lastLayoutSentAt: Date = .distantPast
@@ -482,9 +522,11 @@ public final class RDPSessionController: ObservableObject {
         let finishTeardown: @Sendable () -> Void = {
             mainBox.cleanupOnMain()
             frameBox.clearSession()
-            dispatcher.detachAndDrain()
+            dispatcher.detachImmediately()
             if let destroyBox {
                 DispatchQueue.global(qos: .userInitiated).async {
+                    wim_rdp_disconnect(destroyBox.session)
+                    dispatcher.drainSync()
                     withExtendedLifetime(destroyBox.proxy) {
                         wim_rdp_session_destroy(destroyBox.session)
                     }
@@ -513,6 +555,10 @@ public final class RDPSessionController: ObservableObject {
         self.activePassword = password
         self.desiredLogicalSize = initialLogicalSize
         self.desiredBackingScale = backingScale
+        self.appliedDesktopScaleFactor = CoordinateMapper.effectiveDesktopScaleFactor(
+            backingScaleFactor: backingScale,
+            retinaEnabled: profile.retinaEnabled
+        )
         self.userInitiatedDisconnect = false
         self.lastFailureWasAuth = false
         self.showingPasswordReentry = false
@@ -621,7 +667,7 @@ public final class RDPSessionController: ObservableObject {
             errorMessage: nil
         )
         syncStateFromMachine()
-        teardownRDPSession(onComplete: onTeardownComplete)
+        teardownRDPSession(flushPendingInput: true, onComplete: onTeardownComplete)
     }
 
     public func captureThumbnailIfConnected(force: Bool = false) {
@@ -781,7 +827,19 @@ public final class RDPSessionController: ObservableObject {
     }
 
     public func fitToWindowNow() {
+        refreshDesiredDisplayMetricsFromLiveProvider()
         sendCurrentMonitorLayout(force: true)
+    }
+
+    private func refreshDesiredDisplayMetricsFromLiveProvider() {
+        guard let live = liveDisplayMetricsProvider?(),
+              live.logicalSize.width >= 200,
+              live.logicalSize.height >= 200,
+              live.backingScale > 0 else {
+            return
+        }
+        desiredLogicalSize = live.logicalSize
+        desiredBackingScale = live.backingScale
     }
 
     private func sendCurrentMonitorLayout(force: Bool = false) {
@@ -792,9 +850,16 @@ public final class RDPSessionController: ObservableObject {
             retinaEnabled: profile.retinaEnabled
         )
 
-        if !force,
-           Int(remoteSize.width) == normalized.width,
-           Int(remoteSize.height) == normalized.height {
+        let shouldSend = DesktopDisplayPolicy.shouldSendMonitorLayout(
+            force: force,
+            requestedWidth: normalized.width,
+            requestedHeight: normalized.height,
+            requestedScaleFactor: normalized.desktopScaleFactor,
+            currentRemoteSize: remoteSize,
+            appliedScaleFactor: appliedDesktopScaleFactor,
+            lastClampedLayout: lastSentClampedLayout
+        )
+        if !shouldSend {
             stateMachine.updateDisplayMode(.native)
             syncStateFromMachine()
             return
@@ -818,15 +883,23 @@ public final class RDPSessionController: ObservableObject {
         }
 
         lastLayoutSentAt = Date()
-        awaitingResizeTarget = (normalized.width, normalized.height)
+        var sentW: UInt32 = 0
+        var sentH: UInt32 = 0
+        var sentScale: UInt32 = 0
 
         let sent = wim_rdp_send_monitor_layout(
             session,
             UInt32(normalized.width),
             UInt32(normalized.height),
-            UInt32(normalized.desktopScaleFactor)
+            UInt32(normalized.desktopScaleFactor),
+            &sentW,
+            &sentH,
+            &sentScale
         )
-        AppLogger.rdp.info("SendMonitorLayout \(normalized.width, privacy: .public)x\(normalized.height, privacy: .public) scale=\(normalized.desktopScaleFactor, privacy: .public) current=\(Int(self.remoteSize.width), privacy: .public)x\(Int(self.remoteSize.height), privacy: .public) sent=\(sent, privacy: .public)")
+        let targetW = sentW > 0 ? Int(sentW) : normalized.width
+        let targetH = sentH > 0 ? Int(sentH) : normalized.height
+        let targetScale = sentScale > 0 ? Int(sentScale) : normalized.desktopScaleFactor
+        AppLogger.rdp.info("SendMonitorLayout req=\(normalized.width, privacy: .public)x\(normalized.height, privacy: .public) actual=\(targetW, privacy: .public)x\(targetH, privacy: .public) scale=\(targetScale, privacy: .public) current=\(Int(self.remoteSize.width), privacy: .public)x\(Int(self.remoteSize.height), privacy: .public) sent=\(sent, privacy: .public)")
 
         if !sent {
             awaitingResizeTarget = nil
@@ -835,6 +908,28 @@ public final class RDPSessionController: ObservableObject {
             return
         }
 
+        appliedDesktopScaleFactor = targetScale
+        if targetW != normalized.width || targetH != normalized.height {
+            lastSentClampedLayout = DesktopDisplayPolicy.ClampedMonitorLayout(
+                requestedWidth: normalized.width,
+                requestedHeight: normalized.height,
+                sentWidth: targetW,
+                sentHeight: targetH,
+                scaleFactor: targetScale
+            )
+        } else {
+            lastSentClampedLayout = nil
+        }
+
+        if targetW == Int(remoteSize.width) && targetH == Int(remoteSize.height) {
+            awaitingResizeTarget = nil
+            resizeWatchdogWorkItem?.cancel()
+            stateMachine.updateDisplayMode(.native)
+            syncStateFromMachine()
+            return
+        }
+
+        awaitingResizeTarget = (targetW, targetH)
         resizeWatchdogWorkItem?.cancel()
         let watchdog = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -878,6 +973,8 @@ public final class RDPSessionController: ObservableObject {
     public func syncKeyboardLockState() {
         guard rdpSession != nil, sessionState.isConnected else { return }
         let capsLockOn = NSEvent.modifierFlags.contains(.capsLock)
+        desktopView?.syncCapsLockState(capsLockOn)
+        onRailCapsLockSynced?(capsLockOn)
         let toggleFlags: UInt16 = capsLockOn ? 0x0004 : 0x0000
         inputDispatcher.enqueueFocusIn(toggleFlags: toggleFlags)
     }
@@ -1211,11 +1308,15 @@ public final class RDPSessionController: ObservableObject {
         let proxy = CallbackProxy(controller: self, generation: expectedGen)
         activeCallbackProxy = proxy
 
+        refreshDesiredDisplayMetricsFromLiveProvider()
         let normalized = CoordinateMapper.normalizeRemoteDimensions(
             logicalSize: desiredLogicalSize,
             backingScaleFactor: desiredBackingScale,
             retinaEnabled: profile.retinaEnabled
         )
+        appliedDesktopScaleFactor = normalized.desktopScaleFactor
+        lastSentClampedLayout = nil
+        awaitingResizeTarget = nil
         let parsed = profile.parsedDomainAndUser
         usedReconnectCookieInCurrentAttempt = usingReconnectCookie && hasReconnectCookie
 
@@ -1635,11 +1736,17 @@ public final class RDPSessionController: ObservableObject {
         }
     }
 
-    private func teardownRDPSession(onComplete: (@MainActor @Sendable () -> Void)? = nil) {
+    private func teardownRDPSession(
+        flushPendingInput: Bool = false,
+        onComplete: (@MainActor @Sendable () -> Void)? = nil
+    ) {
         sessionGeneration &+= 1
+        cancelPendingFileTransfers()
         stopClipboardPolling()
         resizeDebounceWorkItem?.cancel()
         resizeWatchdogWorkItem?.cancel()
+        awaitingResizeTarget = nil
+        lastSentClampedLayout = nil
         wakeConnectWorkItem?.cancel()
         wakeConnectWorkItem = nil
         displayControlSupported = false
@@ -1654,13 +1761,23 @@ public final class RDPSessionController: ObservableObject {
         activeCertGate?.cancelAll()
         activeCertGate = nil
         activeCallbackProxy?.certGate.cancelAll()
-        inputDispatcher.detachAndDrain()
+        if flushPendingInput {
+            inputDispatcher.enqueueDetach()
+        } else {
+            inputDispatcher.detachImmediately()
+        }
+        desktopView?.resetRemoteCursorToDefault()
         desktopView?.attachSession(nil)
         if let session = rdpSession {
             let box = SessionDestroyBox(session: session, proxy: activeCallbackProxy)
+            let dispatcher = inputDispatcher
             rdpSession = nil
             activeCallbackProxy = nil
             DispatchQueue.global(qos: .userInitiated).async {
+                if !flushPendingInput {
+                    wim_rdp_disconnect(box.session)
+                }
+                dispatcher.drainSync()
                 withExtendedLifetime(box.proxy) {
                     wim_rdp_session_destroy(box.session)
                 }
@@ -1713,6 +1830,9 @@ public final class RDPSessionController: ObservableObject {
         releaseAllStuckKeys()
         teardownRDPSession()
         lastFailureWasAuth = isAuthFailure
+        if isAuthFailure {
+            activePassword = ""
+        }
 
         if isRemoteLogoff {
             hasReconnectCookie = false
@@ -1901,14 +2021,33 @@ public final class RDPSessionController: ObservableObject {
         }
     }
 
+    private func runClipboardFileIO<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            clipboardFileIOQueue.async {
+                do {
+                    continuation.resume(returning: try work())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     private func handleClipboardFilesAnnounced(_ rawEntries: [RemoteClipboardFileEntry]) {
-        guard profile.clipboardEnabled, sessionState.isConnected, let activeSession = rdpSession else { return }
+        guard profile.clipboardEnabled, sessionState.isConnected, rdpSession != nil else { return }
 
         cancelPendingFileTransfers()
         let expectedGen = sessionGeneration
 
         activeFileTransferTask = Task { [weak self] in
-            guard let self else { return }
+            guard !Task.isCancelled,
+                  let self,
+                  self.sessionGeneration == expectedGen,
+                  self.profile.clipboardEnabled,
+                  self.sessionState.isConnected,
+                  let lockSession = self.rdpSession else {
+                return
+            }
 
             let sanitized: [(entry: RemoteClipboardFileEntry, relPosix: String)] = rawEntries.compactMap { entry in
                 guard let rel = ClipboardFileHelper.sanitizeRelativePath(entry.relativePath) else {
@@ -1920,18 +2059,26 @@ public final class RDPSessionController: ObservableObject {
 
             let clipDataId = self.nextClipLockId
             self.nextClipLockId &+= 1
-            let locked = wim_rdp_clipboard_lock(activeSession, clipDataId)
+            let locked = wim_rdp_clipboard_lock(lockSession, clipDataId)
 
             defer {
-                if locked, self.sessionGeneration == expectedGen, self.rdpSession == activeSession {
-                    _ = wim_rdp_clipboard_unlock(activeSession, clipDataId)
+                if locked,
+                   self.sessionGeneration == expectedGen,
+                   let currentSession = self.rdpSession {
+                    _ = wim_rdp_clipboard_unlock(currentSession, clipDataId)
                 }
             }
 
             var resolvedSizes: [UInt32: UInt64] = [:]
             var totalBytes: UInt64 = 0
             for item in sanitized where !item.entry.isDirectory {
-                if Task.isCancelled || self.sessionGeneration != expectedGen { return }
+                guard !Task.isCancelled,
+                      self.sessionGeneration == expectedGen,
+                      self.profile.clipboardEnabled,
+                      self.sessionState.isConnected,
+                      let activeSession = self.rdpSession else {
+                    return
+                }
                 let fileSize: UInt64
                 if item.entry.hasFileSize {
                     fileSize = item.entry.fileSize
@@ -1959,116 +2106,156 @@ public final class RDPSessionController: ObservableObject {
 
             let stagingDir: URL
             do {
-                stagingDir = try ClipboardFileHelper.createStagingDirectory()
+                stagingDir = try await self.runClipboardFileIO {
+                    try ClipboardFileHelper.createStagingDirectory()
+                }
             } catch {
                 AppLogger.clipboard.error("Failed to create clipboard staging dir: \(error.localizedDescription, privacy: .public)")
                 self.showClipboardStatus("创建临时文件目录失败")
                 return
             }
 
+            guard !Task.isCancelled, self.sessionGeneration == expectedGen else {
+                let dirToRemove = stagingDir
+                clipboardFileIOQueue.async { try? FileManager.default.removeItem(at: dirToRemove) }
+                return
+            }
+
             self.showClipboardStatus("正在同步远端文件...", autoDismiss: false)
 
-            let fm = FileManager.default
             var transferredBytes: UInt64 = 0
             let chunkSize: UInt32 = 262_144
 
             for item in sanitized {
                 if Task.isCancelled || self.sessionGeneration != expectedGen {
-                    try? fm.removeItem(at: stagingDir)
+                    let dirToRemove = stagingDir
+                    clipboardFileIOQueue.async { try? FileManager.default.removeItem(at: dirToRemove) }
                     return
                 }
 
                 let destURL = stagingDir.appendingPathComponent(item.relPosix)
                 if item.entry.isDirectory {
                     do {
-                        try fm.createDirectory(at: destURL, withIntermediateDirectories: true)
+                        try await self.runClipboardFileIO {
+                            try FileManager.default.createDirectory(at: destURL, withIntermediateDirectories: true)
+                        }
                     } catch {
-                        try? fm.removeItem(at: stagingDir)
+                        let dirToRemove = stagingDir
+                        clipboardFileIOQueue.async { try? FileManager.default.removeItem(at: dirToRemove) }
                         self.showClipboardStatus("创建本地文件夹失败")
                         return
                     }
                     continue
                 }
 
-                do {
-                    try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                } catch {
-                    try? fm.removeItem(at: stagingDir)
-                    self.showClipboardStatus("创建本地目录失败")
-                    return
-                }
-
                 let expectedSize = resolvedSizes[item.entry.listIndex] ?? 0
                 if expectedSize == 0 {
-                    guard fm.createFile(atPath: destURL.path, contents: Data()) else {
-                        try? fm.removeItem(at: stagingDir)
+                    let created: Bool = (try? await self.runClipboardFileIO {
+                        let fm = FileManager.default
+                        try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        return fm.createFile(atPath: destURL.path, contents: Data())
+                    }) ?? false
+                    guard created else {
+                        let dirToRemove = stagingDir
+                        clipboardFileIOQueue.async { try? FileManager.default.removeItem(at: dirToRemove) }
                         self.showClipboardStatus("创建本地空文件失败")
                         return
                     }
                     continue
                 }
 
-                guard fm.createFile(atPath: destURL.path, contents: nil),
-                      let handle = try? FileHandle(forWritingTo: destURL) else {
-                    try? fm.removeItem(at: stagingDir)
+                final class BackgroundFileWriter: @unchecked Sendable {
+                    let handle: FileHandle
+                    init(url: URL) throws {
+                        let fm = FileManager.default
+                        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        guard fm.createFile(atPath: url.path, contents: nil) else {
+                            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
+                        }
+                        self.handle = try FileHandle(forWritingTo: url)
+                    }
+                }
+
+                let writer: BackgroundFileWriter
+                do {
+                    writer = try await self.runClipboardFileIO {
+                        try BackgroundFileWriter(url: destURL)
+                    }
+                } catch {
+                    let dirToRemove = stagingDir
+                    clipboardFileIOQueue.async { try? FileManager.default.removeItem(at: dirToRemove) }
                     self.showClipboardStatus("写入本地文件失败")
                     return
                 }
 
-                let (cancelledOrStale, failed) = await { () -> (Bool, Bool) in
-                    defer { try? handle.close() }
-                    var offset: UInt64 = 0
-                    while offset < expectedSize {
-                        if Task.isCancelled || self.sessionGeneration != expectedGen {
-                            return (true, false)
-                        }
-                        let remaining = expectedSize - offset
-                        let reqLen = UInt32(min(UInt64(chunkSize), remaining))
-                        let chunk = await self.requestRemoteFileRange(
-                            session: activeSession,
-                            listIndex: item.entry.listIndex,
-                            offset: offset,
-                            length: reqLen,
-                            clipDataId: clipDataId,
-                            locked: locked
-                        )
-                        if Task.isCancelled || self.sessionGeneration != expectedGen {
-                            return (true, false)
-                        }
-                        guard let chunk,
-                              !chunk.isEmpty,
-                              UInt64(chunk.count) <= remaining,
-                              let nextTransferred = ClipboardFileHelper.accumulateByteCount(transferredBytes, adding: UInt64(chunk.count)) else {
-                            return (false, true)
-                        }
-                        do {
-                            try handle.write(contentsOf: chunk)
-                        } catch {
-                            return (false, true)
-                        }
-                        offset += UInt64(chunk.count)
-                        transferredBytes = nextTransferred
-                        if totalBytes > 512 * 1024 {
-                            let pct = min(100, Int((Double(transferredBytes) / Double(totalBytes)) * 100.0))
-                            self.showClipboardStatus("正在同步文件 (\(pct)%)...", autoDismiss: false)
-                        }
+                var cancelledOrStale = false
+                var failed = false
+                var offset: UInt64 = 0
+                while offset < expectedSize {
+                    guard !Task.isCancelled,
+                          self.sessionGeneration == expectedGen,
+                          self.profile.clipboardEnabled,
+                          self.sessionState.isConnected,
+                          let activeSession = self.rdpSession else {
+                        cancelledOrStale = true
+                        break
                     }
-                    return (false, false)
-                }()
+                    let remaining = expectedSize - offset
+                    let reqLen = UInt32(min(UInt64(chunkSize), remaining))
+                    let chunk = await self.requestRemoteFileRange(
+                        session: activeSession,
+                        listIndex: item.entry.listIndex,
+                        offset: offset,
+                        length: reqLen,
+                        clipDataId: clipDataId,
+                        locked: locked
+                    )
+                    if Task.isCancelled || self.sessionGeneration != expectedGen {
+                        cancelledOrStale = true
+                        break
+                    }
+                    guard let chunk,
+                          !chunk.isEmpty,
+                          UInt64(chunk.count) <= remaining,
+                          let nextTransferred = ClipboardFileHelper.accumulateByteCount(transferredBytes, adding: UInt64(chunk.count)) else {
+                        failed = true
+                        break
+                    }
+                    do {
+                        try await self.runClipboardFileIO {
+                            try writer.handle.write(contentsOf: chunk)
+                        }
+                    } catch {
+                        failed = true
+                        break
+                    }
+                    offset += UInt64(chunk.count)
+                    transferredBytes = nextTransferred
+                    if totalBytes > 512 * 1024 {
+                        let pct = min(100, Int((Double(transferredBytes) / Double(totalBytes)) * 100.0))
+                        self.showClipboardStatus("正在同步文件 (\(pct)%)...", autoDismiss: false)
+                    }
+                }
+                _ = try? await self.runClipboardFileIO {
+                    try writer.handle.close()
+                }
 
                 if cancelledOrStale {
-                    try? fm.removeItem(at: stagingDir)
+                    let dirToRemove = stagingDir
+                    clipboardFileIOQueue.async { try? FileManager.default.removeItem(at: dirToRemove) }
                     return
                 }
                 if failed {
-                    try? fm.removeItem(at: stagingDir)
+                    let dirToRemove = stagingDir
+                    clipboardFileIOQueue.async { try? FileManager.default.removeItem(at: dirToRemove) }
                     self.showClipboardStatus("文件传输中断")
                     return
                 }
             }
 
             guard !Task.isCancelled, self.sessionGeneration == expectedGen else {
-                try? fm.removeItem(at: stagingDir)
+                let dirToRemove = stagingDir
+                clipboardFileIOQueue.async { try? FileManager.default.removeItem(at: dirToRemove) }
                 return
             }
 
@@ -2077,7 +2264,8 @@ public final class RDPSessionController: ObservableObject {
                 sanitizedRelativePaths: sanitized.map(\.relPosix)
             )
             guard !topLevelURLs.isEmpty else {
-                try? fm.removeItem(at: stagingDir)
+                let dirToRemove = stagingDir
+                clipboardFileIOQueue.async { try? FileManager.default.removeItem(at: dirToRemove) }
                 return
             }
 
@@ -2089,11 +2277,10 @@ public final class RDPSessionController: ObservableObject {
             pb.writeObjects(topLevelURLs as [NSURL])
             self.lastPasteboardChangeCount = pb.changeCount
 
-            if let previousDir = self.lastStagingDirectoryURL,
-               previousDir.standardizedFileURL.path != stagingDir.standardizedFileURL.path {
-                try? fm.removeItem(at: previousDir)
-            }
             self.lastStagingDirectoryURL = stagingDir
+            DispatchQueue.global(qos: .utility).async {
+                ClipboardFileHelper.pruneStaleStagingDirectories(olderThan: 1800)
+            }
 
             AppLogger.clipboard.info("Synced \(topLevelURLs.count, privacy: .public) remote file item(s) to Mac pasteboard")
             self.showClipboardStatus("已同步 \(topLevelURLs.count) 项文件，可在 Mac 粘贴")
@@ -2202,8 +2389,8 @@ public final class RDPSessionController: ObservableObject {
         let trimmedFingerprint = fingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedFingerprint.isEmpty else { return 0 }
         let eval = trustStore.evaluate(host: host, port: port, fingerprint: trimmedFingerprint)
-        if case .trusted = eval, changedFromOldFingerprint == nil {
-            return 1
+        if case .trusted = eval {
+            return 2
         }
 
         let challenge: CertificateChallenge
@@ -2388,7 +2575,7 @@ public final class RDPSessionController: ObservableObject {
     }
 
     private func handlePointerSet(bgraData: Data, width: Int, height: Int, hotX: Int, hotY: Int) {
-        let scaleFactor = profile.retinaEnabled ? 200 : 100
+        let scaleFactor = appliedDesktopScaleFactor
         if let cursor = RemoteCursorDecoder.makeCursor(
             bgraData: bgraData,
             width: width,

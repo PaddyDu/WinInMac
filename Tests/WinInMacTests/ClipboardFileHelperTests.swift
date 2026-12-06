@@ -137,4 +137,19 @@ final class ClipboardFileHelperTests: XCTestCase {
         XCTAssertFalse(relPaths.contains { $0.hasSuffix("deep.txt") })
         XCTAssertFalse(relPaths.contains { $0.contains(subFolderName) })
     }
+
+    func testEnumerateLocalFilesRejectsBackslashInjectionInMacFilenames() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wininmac-backslash-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let badFile = tmpDir.appendingPathComponent("..\\evil.txt")
+        let goodFile = tmpDir.appendingPathComponent("safe.txt")
+        try Data("bad".utf8).write(to: badFile)
+        try Data("ok".utf8).write(to: goodFile)
+
+        let entries = ClipboardFileHelper.enumerateLocalFiles(from: [badFile, goodFile])
+        XCTAssertEqual(entries.map(\.relativeWindowsPath), ["safe.txt"])
+    }
 }

@@ -12,6 +12,9 @@ public struct RemoteAppLauncherSheet: View {
     @State private var runCommand: String = ""
     @State private var rememberCommand: Bool = true
     @State private var hoveredAppId: UUID?
+    @State private var iconCache: [UUID: NSImage] = [:]
+    @State private var hasAppsDirectory: Bool = false
+    @State private var hasLaunched: Bool = false
     @FocusState private var isRunFieldFocused: Bool
 
     private let quickCommandChips: [String] = ["cmd", "calc", "powershell", "mspaint", "taskmgr"]
@@ -127,6 +130,7 @@ public struct RemoteAppLauncherSheet: View {
                                 }
                                 .buttonStyle(.plain)
                                 .help("清空")
+                                .accessibilityLabel("清空命令")
                             }
 
                             Button("运行") {
@@ -135,6 +139,7 @@ public struct RemoteAppLauncherSheet: View {
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
                             .disabled(resolvedPreview == nil)
+                            .keyboardShortcut(.defaultAction)
                         }
                         .padding(.horizontal, 11)
                         .padding(.vertical, 8)
@@ -196,7 +201,7 @@ public struct RemoteAppLauncherSheet: View {
             Divider()
 
             HStack {
-                if FileManager.default.fileExists(atPath: DockProxyManager.appsDirectoryURL.path) {
+                if hasAppsDirectory {
                     Button("在访达中查看 Mac 应用") {
                         NSWorkspace.shared.activateFileViewerSelecting([DockProxyManager.appsDirectoryURL])
                     }
@@ -210,14 +215,42 @@ public struct RemoteAppLauncherSheet: View {
                 }
                 Spacer()
                 Button("取消") {
-                    dismiss()
+                    guard !hasLaunched else { return }
                     onCancel?()
+                    dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
             }
             .padding(14)
         }
         .frame(width: 500, height: 468)
+        .task(id: displayedApps.map(\.id)) {
+            let appsSnapshot = displayedApps
+            let displayName = editableProfile.displayName
+            let dir = DockProxyManager.appsDirectoryURL
+            let (dirExists, loaded) = await Task.detached(priority: .utility) { () -> (Bool, [UUID: NSImage]) in
+                let exists = FileManager.default.fileExists(atPath: dir.path)
+                var result: [UUID: NSImage] = [:]
+                let suffixedName = DockProxyManager.sanitizeFileNameComponent(displayName)
+                for app in appsSnapshot {
+                    let base = DockProxyManager.sanitizeFileNameComponent(app.name, fallback: app.stableAppKey)
+                    let primary = dir.appendingPathComponent("\(base).app/Contents/Resources/AppIcon.png")
+                    if let img = NSImage(contentsOf: primary) {
+                        result[app.id] = img
+                    } else {
+                        let alt = dir.appendingPathComponent("\(base) - \(suffixedName).app/Contents/Resources/AppIcon.png")
+                        if let img = NSImage(contentsOf: alt) {
+                            result[app.id] = img
+                        }
+                    }
+                }
+                return (exists, result)
+            }.value
+            hasAppsDirectory = dirExists
+            for (id, image) in loaded {
+                iconCache[id] = image
+            }
+        }
         .onAppear {
             DispatchQueue.main.async {
                 isRunFieldFocused = true
@@ -292,6 +325,7 @@ public struct RemoteAppLauncherSheet: View {
                 }
                 .buttonStyle(.plain)
                 .help("从最近使用移除")
+                .accessibilityLabel("从最近使用移除")
                 .padding(.trailing, 4)
             }
         }
@@ -302,7 +336,7 @@ public struct RemoteAppLauncherSheet: View {
 
     @ViewBuilder
     private func appIconThumbnail(for app: RemoteAppDefinition) -> some View {
-        if let nsImage = cachedProxyIcon(for: app) {
+        if let nsImage = iconCache[app.id] {
             Image(nsImage: nsImage)
                 .resizable()
                 .interpolation(.high)
@@ -316,25 +350,15 @@ public struct RemoteAppLauncherSheet: View {
         }
     }
 
-    private func cachedProxyIcon(for app: RemoteAppDefinition) -> NSImage? {
-        let base = DockProxyManager.sanitizeFileNameComponent(app.name, fallback: app.stableAppKey)
-        let dir = DockProxyManager.appsDirectoryURL
-        let primary = dir.appendingPathComponent("\(base).app/Contents/Resources/AppIcon.png")
-        if let img = NSImage(contentsOf: primary) {
-            return img
-        }
-        let suffixedName = DockProxyManager.sanitizeFileNameComponent(editableProfile.displayName)
-        let alt = dir.appendingPathComponent("\(base) - \(suffixedName).app/Contents/Resources/AppIcon.png")
-        return NSImage(contentsOf: alt)
-    }
-
     private func launchFromRunBox() {
         guard let resolved = resolvedPreview else { return }
         launchApp(resolved, recordInHistory: rememberCommand)
     }
 
     private func launchApp(_ app: RemoteAppDefinition, recordInHistory: Bool) {
-        dismiss()
+        guard !hasLaunched else { return }
+        hasLaunched = true
         onLaunch(editableProfile, app.normalizedForExecution(), recordInHistory)
+        dismiss()
     }
 }

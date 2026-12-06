@@ -104,4 +104,38 @@ final class RailCoordinateMapperTests: XCTestCase {
         )
         XCTAssertNil(completelyOffscreen)
     }
+
+    func testOutwardDragMapsBeyondWindowBoundsIntoDesktop() {
+        let desktopSize = CGSize(width: 2880, height: 1800)
+        let remoteWindowRect = CGRect(x: 200, y: 100, width: 1000, height: 600)
+        let viewSize = CGSize(width: 500, height: 300)
+
+        // Drag 50pt right of the window's right edge -> +100 remote px -> x = 1300
+        let rightOutward = RailCoordinateMapper.remotePoint(
+            fromLocalViewPoint: CGPoint(x: 550, y: 150),
+            viewSize: viewSize,
+            remoteWindowRect: remoteWindowRect,
+            remoteDesktopSize: desktopSize
+        )
+        XCTAssertEqual(rightOutward?.x, 1300)
+        XCTAssertEqual(rightOutward?.y, 400)
+
+        // Drag 50pt left of the window's left edge -> -100 remote px -> x = 100
+        let leftOutward = RailCoordinateMapper.remotePoint(
+            fromLocalViewPoint: CGPoint(x: -50, y: 150),
+            viewSize: viewSize,
+            remoteWindowRect: remoteWindowRect,
+            remoteDesktopSize: desktopSize
+        )
+        XCTAssertEqual(leftOutward?.x, 100)
+
+        // Far outside desktop clamps cleanly to desktop boundaries [0, width-1]
+        let clampedRight = RailCoordinateMapper.remotePoint(
+            fromLocalViewPoint: CGPoint(x: 2000, y: 150),
+            viewSize: viewSize,
+            remoteWindowRect: remoteWindowRect,
+            remoteDesktopSize: desktopSize
+        )
+        XCTAssertEqual(clampedRight?.x, 2879)
+    }
 }

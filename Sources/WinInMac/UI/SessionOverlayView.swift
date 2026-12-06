@@ -1,11 +1,78 @@
 import SwiftUI
 
+@MainActor
+public final class SessionWindowUIState: ObservableObject {
+    @Published public var isFullScreen: Bool = false
+    @Published public var showFullScreenExitHint: Bool = false
+
+    private var hideHintWorkItem: DispatchWorkItem?
+    private var isHintHovered: Bool = false
+
+    public init() {}
+
+    public func presentFullScreenExitHint(duration: TimeInterval = 4.0) {
+        hideHintWorkItem?.cancel()
+        hideHintWorkItem = nil
+        showFullScreenExitHint = true
+        guard !isHintHovered else { return }
+        scheduleHintDismiss(after: duration)
+    }
+
+    public func setFullScreenHintHovering(_ hovering: Bool) {
+        isHintHovered = hovering
+        if hovering {
+            hideHintWorkItem?.cancel()
+            hideHintWorkItem = nil
+        } else if showFullScreenExitHint {
+            scheduleHintDismiss(after: 1.2)
+        }
+    }
+
+    public func dismissFullScreenExitHint() {
+        hideHintWorkItem?.cancel()
+        hideHintWorkItem = nil
+        isHintHovered = false
+        showFullScreenExitHint = false
+    }
+
+    private func scheduleHintDismiss(after delay: TimeInterval) {
+        hideHintWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, !self.isHintHovered else { return }
+            self.hideHintWorkItem = nil
+            self.showFullScreenExitHint = false
+        }
+        hideHintWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.1, delay), execute: item)
+    }
+}
+
+private struct InteractiveOverlayRectsKey: PreferenceKey {
+    static var defaultValue: [CGRect] = []
+
+    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
 public struct SessionOverlayView: View {
     @ObservedObject var controller: RDPSessionController
+    @ObservedObject var uiState: SessionWindowUIState
+    let onInteractiveRectsChanged: ([CGRect]) -> Void
+    let onExitFullScreen: () -> Void
     let onCloseWindow: () -> Void
 
-    public init(controller: RDPSessionController, onCloseWindow: @escaping () -> Void) {
+    public init(
+        controller: RDPSessionController,
+        uiState: SessionWindowUIState,
+        onInteractiveRectsChanged: @escaping ([CGRect]) -> Void = { _ in },
+        onExitFullScreen: @escaping () -> Void = {},
+        onCloseWindow: @escaping () -> Void
+    ) {
         self.controller = controller
+        self.uiState = uiState
+        self.onInteractiveRectsChanged = onInteractiveRectsChanged
+        self.onExitFullScreen = onExitFullScreen
         self.onCloseWindow = onCloseWindow
     }
 
@@ -95,6 +162,10 @@ public struct SessionOverlayView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .coordinateSpace(name: "SessionOverlayRoot")
+        .onPreferenceChange(InteractiveOverlayRectsKey.self) { rects in
+            onInteractiveRectsChanged(rects)
+        }
         .sheet(
             item: $controller.pendingCertificateChallenge,
             onDismiss: { controller.cancelPendingCertificateChallengeIfNeeded() }
@@ -118,25 +189,32 @@ public struct SessionOverlayView: View {
     @ViewBuilder
     private func connectedHud(displayMode: DisplayMode, notice: SessionNotice?) -> some View {
         VStack(spacing: 10) {
-            HStack(spacing: 8) {
-                Spacer()
-                if displayMode == .scaledFallback {
-                    pillBadge(
-                        icon: "arrow.up.left.and.arrow.down.right",
-                        text: "缩放显示",
-                        helpText: "远端未响应动态分辨率调整，已按原比例缩放"
-                    )
+            if displayMode == .scaledFallback || !controller.profile.clipboardEnabled {
+                HStack(spacing: 8) {
+                    Spacer()
+                    if displayMode == .scaledFallback {
+                        pillBadge(
+                            icon: "arrow.up.left.and.arrow.down.right",
+                            text: "缩放显示"
+                        )
+                    }
+                    if !controller.profile.clipboardEnabled {
+                        pillBadge(
+                            icon: "doc.on.clipboard",
+                            text: "剪贴板已关"
+                        )
+                    }
                 }
-                if !controller.profile.clipboardEnabled {
-                    pillBadge(
-                        icon: "doc.on.clipboard",
-                        text: "剪贴板已关",
-                        helpText: "此连接已关闭双向剪贴板传输"
-                    )
-                }
+                .padding(.top, 12)
+                .padding(.trailing, 14)
             }
-            .padding(.top, 12)
-            .padding(.trailing, 14)
+
+            if uiState.showFullScreenExitHint {
+                fullScreenExitHintPill
+                    .padding(.top, (displayMode == .scaledFallback || !controller.profile.clipboardEnabled) ? 0 : 14)
+                    .background(interactiveRectReporter)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
 
             if let transferStatus = controller.clipboardTransferStatus {
                 HStack(spacing: 8) {
@@ -163,6 +241,16 @@ public struct SessionOverlayView: View {
             Spacer()
         }
         .animation(.easeOut(duration: 0.2), value: notice)
+        .animation(.easeOut(duration: 0.22), value: uiState.showFullScreenExitHint)
+    }
+
+    private var interactiveRectReporter: some View {
+        GeometryReader { proxy in
+            Color.clear.preference(
+                key: InteractiveOverlayRectsKey.self,
+                value: [proxy.frame(in: .named("SessionOverlayRoot"))]
+            )
+        }
     }
 
     @ViewBuilder
@@ -196,6 +284,7 @@ public struct SessionOverlayView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(interactiveRectReporter)
             .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
 
         case .remoteDisplayScaleFallback:
@@ -207,17 +296,45 @@ public struct SessionOverlayView: View {
                 Button("关闭") {
                     controller.dismissNotice()
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(interactiveRectReporter)
             .shadow(color: .black.opacity(0.24), radius: 8, y: 3)
         }
     }
 
-    private func pillBadge(icon: String, text: String, helpText: String) -> some View {
+    private var fullScreenExitHintPill: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.down.right.and.arrow.up.left")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+            Text("按 ⌃⌘F 或将鼠标移至屏幕顶部退出全屏")
+                .font(.callout.weight(.medium))
+            Button("退出全屏") {
+                uiState.dismissFullScreenExitHint()
+                onExitFullScreen()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
+        )
+        .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
+        .onHover { hovering in
+            uiState.setFullScreenHintHovering(hovering)
+        }
+    }
+
+    private func pillBadge(icon: String, text: String) -> some View {
         HStack(spacing: 5) {
             Image(systemName: icon)
                 .font(.caption2)
@@ -231,7 +348,6 @@ public struct SessionOverlayView: View {
         .overlay(
             Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
         )
-        .help(helpText)
         .allowsHitTesting(false)
     }
 

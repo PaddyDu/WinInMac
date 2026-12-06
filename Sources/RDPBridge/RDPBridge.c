@@ -350,7 +350,6 @@ static UINT wim_cliprdr_monitor_ready(CliprdrClientContext* cliprdr,
             desiredFlags = 0;
         }
         session->negotiatedClipFlags = desiredFlags;
-        session->clipboardReady = true;
         useLongNames = session->serverUseLongFormatNames;
         pthread_mutex_unlock(&session->channelLock);
     }
@@ -378,6 +377,12 @@ static UINT wim_cliprdr_monitor_ready(CliprdrClientContext* cliprdr,
         listRc = cliprdr->ClientFormatList(cliprdr, &initList);
     }
 
+    if (session && capRc == CHANNEL_RC_OK) {
+        pthread_mutex_lock(&session->channelLock);
+        session->clipboardReady = true;
+        pthread_mutex_unlock(&session->channelLock);
+    }
+
     fprintf(stderr,
             "[WinInMac][Clip] MonitorReady caps=%u initList=%u flags=0x%x longNames=%d\n",
             capRc,
@@ -385,7 +390,7 @@ static UINT wim_cliprdr_monitor_ready(CliprdrClientContext* cliprdr,
             desiredFlags,
             useLongNames ? 1 : 0);
 
-    if (session && session->callbacks.onClipboardReady) {
+    if (session && capRc == CHANNEL_RC_OK && session->callbacks.onClipboardReady) {
         session->callbacks.onClipboardReady(session->callbacks.userData);
     }
     return capRc != CHANNEL_RC_OK ? capRc : listRc;
@@ -407,9 +412,7 @@ static UINT wim_cliprdr_server_capabilities(CliprdrClientContext* cliprdr,
                 loggedFlags = gen->generalFlags;
                 session->hasServerClipCaps = true;
                 session->serverClipFlags = gen->generalFlags;
-                if (gen->generalFlags & CB_USE_LONG_FORMAT_NAMES) {
-                    session->serverUseLongFormatNames = true;
-                }
+                session->serverUseLongFormatNames = (gen->generalFlags & CB_USE_LONG_FORMAT_NAMES) != 0;
             }
         }
         longNames = session->serverUseLongFormatNames;
@@ -868,7 +871,9 @@ static UINT wim_cliprdr_server_file_contents_request(CliprdrClientContext* clipr
     resp.common.msgType = CB_FILECONTENTS_RESPONSE;
     resp.streamId = request ? request->streamId : 0;
 
-    if (!session || !atomic_load(&session->clipboardEnabled) || !request) {
+    if (!session || !atomic_load(&session->clipboardEnabled) || !request ||
+        (request->dwFlags & (FILECONTENTS_SIZE | FILECONTENTS_RANGE)) ==
+            (FILECONTENTS_SIZE | FILECONTENTS_RANGE)) {
         resp.common.msgFlags = CB_RESPONSE_FAIL;
         if (cliprdr && cliprdr->ClientFileContentsResponse) {
             return cliprdr->ClientFileContentsResponse(cliprdr, &resp);
@@ -897,11 +902,13 @@ static UINT wim_cliprdr_server_file_contents_request(CliprdrClientContext* clipr
         list = session->outgoingFiles;
         count = session->outgoingFileCount;
     }
+
     if (list && request->listIndex < count) {
         found = true;
         targetSize = list[request->listIndex].isDirectory ? 0 : list[request->listIndex].fileSize;
         targetIsDir = list[request->listIndex].isDirectory;
-        if (!targetIsDir && (request->dwFlags & FILECONTENTS_RANGE)) {
+        if (!targetIsDir && (request->dwFlags & FILECONTENTS_RANGE) &&
+            !(request->dwFlags & FILECONTENTS_SIZE)) {
             targetPath = wim_strdup_safe(list[request->listIndex].localPath);
         }
     }
@@ -1579,12 +1586,14 @@ static BOOL wim_pointer_set_position(rdpContext* context, UINT32 x, UINT32 y) {
 
 static BOOL wim_begin_paint(rdpContext* context) {
     WIMRDPSession* session = wim_session_from_context(context);
-    if (!session || !context->gdi || !context->gdi->primary ||
+    if (!session) return FALSE;
+    pthread_mutex_lock(&session->frameLock);
+    if (!context->gdi || !context->gdi->primary ||
         !context->gdi->primary->hdc || !context->gdi->primary->hdc->hwnd ||
         !context->gdi->primary->hdc->hwnd->invalid) {
+        pthread_mutex_unlock(&session->frameLock);
         return FALSE;
     }
-    pthread_mutex_lock(&session->frameLock);
     session->paintLockDepth++;
     context->gdi->primary->hdc->hwnd->invalid->null = TRUE;
     return TRUE;
@@ -1782,9 +1791,17 @@ static BOOL wim_post_connect(freerdp* instance) {
     WIMRDPSession* session = wim_session_from_context(instance->context);
     if (!session) return FALSE;
 
+    pthread_mutex_lock(&session->frameLock);
     if (!gdi_init(instance, PIXEL_FORMAT_BGRX32)) {
+        pthread_mutex_unlock(&session->frameLock);
         return FALSE;
     }
+    session->hasDirty = true;
+    session->forceFullRefresh = true;
+    atomic_store(&session->frameNotifyPending, false);
+    UINT32 w = instance->context->gdi ? (UINT32)instance->context->gdi->width : 0;
+    UINT32 h = instance->context->gdi ? (UINT32)instance->context->gdi->height : 0;
+    pthread_mutex_unlock(&session->frameLock);
 
     if (instance->context->graphics) {
         rdpPointer pointerProto = { 0 };
@@ -1813,18 +1830,10 @@ static BOOL wim_post_connect(freerdp* instance) {
         update->window->NonMonitoredDesktop = wim_non_monitored_desktop;
     }
 
-    pthread_mutex_lock(&session->frameLock);
-    session->hasDirty = true;
-    session->forceFullRefresh = true;
-    atomic_store(&session->frameNotifyPending, false);
-    pthread_mutex_unlock(&session->frameLock);
-
     pthread_mutex_lock(&session->channelLock);
     atomic_store(&session->isConnected, true);
     pthread_mutex_unlock(&session->channelLock);
 
-    UINT32 w = (UINT32)instance->context->gdi->width;
-    UINT32 h = (UINT32)instance->context->gdi->height;
     fprintf(stderr, "[WinInMac][RDP] Connected desktop: %ux%u\n", w, h);
     if (session->callbacks.onConnected) {
         session->callbacks.onConnected(session->callbacks.userData, w, h);
@@ -2236,7 +2245,10 @@ void wim_rdp_session_destroy(WIMRDPSession* session) {
 bool wim_rdp_send_monitor_layout(WIMRDPSession* session,
                                  uint32_t width,
                                  uint32_t height,
-                                 uint32_t desktopScaleFactor) {
+                                 uint32_t desktopScaleFactor,
+                                 uint32_t* outSentWidth,
+                                 uint32_t* outSentHeight,
+                                 uint32_t* outSentScaleFactor) {
     if (!session) return false;
 
     pthread_mutex_lock(&session->channelLock);
@@ -2258,6 +2270,9 @@ bool wim_rdp_send_monitor_layout(WIMRDPSession* session,
         }
     }
     uint32_t scale = (desktopScaleFactor >= 150) ? 200 : 100;
+    if (outSentWidth) *outSentWidth = w;
+    if (outSentHeight) *outSentHeight = h;
+    if (outSentScaleFactor) *outSentScaleFactor = scale;
 
     DISPLAY_CONTROL_MONITOR_LAYOUT layout = { 0 };
     layout.Flags = DISPLAY_CONTROL_MONITOR_PRIMARY;
@@ -2300,7 +2315,8 @@ void wim_rdp_set_clipboard_enabled(WIMRDPSession* session, bool enabled) {
         pthread_mutex_unlock(&session->clipLock);
 
         pthread_mutex_lock(&session->channelLock);
-        if (atomic_load(&session->isConnected) && session->cliprdr && session->cliprdr->ClientFormatList) {
+        if (atomic_load(&session->isConnected) && session->clipboardReady &&
+            session->cliprdr && session->cliprdr->ClientFormatList) {
             CLIPRDR_FORMAT_LIST emptyList = { 0 };
             emptyList.common.msgType = CB_FORMAT_LIST;
             emptyList.common.msgFlags = session->serverUseLongFormatNames ? 0 : CB_ASCII_NAMES;
@@ -2315,7 +2331,8 @@ void wim_rdp_set_clipboard_enabled(WIMRDPSession* session, bool enabled) {
 bool wim_rdp_clipboard_announce_utf16(WIMRDPSession* session,
                                       const uint8_t* utf16Data,
                                       size_t byteLength) {
-    if (!session || !atomic_load(&session->clipboardEnabled) || byteLength > WIM_MAX_CLIPBOARD_BYTES) {
+    if (!session || !atomic_load(&session->clipboardEnabled) ||
+        !utf16Data || byteLength == 0 || byteLength > WIM_MAX_CLIPBOARD_BYTES) {
         return false;
     }
 
@@ -2326,23 +2343,19 @@ bool wim_rdp_clipboard_announce_utf16(WIMRDPSession* session,
         return false;
     }
 
+    uint8_t* nextBuf = (uint8_t*)malloc(byteLength);
+    if (!nextBuf) {
+        pthread_mutex_unlock(&session->channelLock);
+        return false;
+    }
+    memcpy(nextBuf, utf16Data, byteLength);
+
     pthread_mutex_lock(&session->clipLock);
     wim_clear_outgoing_files_locked(session);
     wim_clear_outgoing_image_locked(session);
-    if (utf16Data && byteLength > 0) {
-        uint8_t* nextBuf = (uint8_t*)malloc(byteLength);
-        if (!nextBuf) {
-            pthread_mutex_unlock(&session->clipLock);
-            pthread_mutex_unlock(&session->channelLock);
-            return false;
-        }
-        memcpy(nextBuf, utf16Data, byteLength);
-        free(session->outgoingClipboardUtf16);
-        session->outgoingClipboardUtf16 = nextBuf;
-        session->outgoingClipboardLen = byteLength;
-    } else {
-        wim_clear_outgoing_text_locked(session);
-    }
+    free(session->outgoingClipboardUtf16);
+    session->outgoingClipboardUtf16 = nextBuf;
+    session->outgoingClipboardLen = byteLength;
     pthread_mutex_unlock(&session->clipLock);
 
     CLIPRDR_FORMAT format = { 0 };
@@ -2460,16 +2473,6 @@ bool wim_rdp_clipboard_announce_image(WIMRDPSession* session,
         return false;
     }
 
-    pthread_mutex_lock(&session->clipLock);
-    wim_clear_outgoing_text_locked(session);
-    wim_clear_outgoing_files_locked(session);
-    wim_clear_outgoing_image_locked(session);
-    session->outgoingClipboardPng = pngCopy;
-    session->outgoingClipboardPngLen = pngCopy ? pngLength : 0;
-    session->outgoingClipboardDib = dibCopy;
-    session->outgoingClipboardDibLen = dibCopy ? dibLength : 0;
-    pthread_mutex_unlock(&session->clipLock);
-
     CLIPRDR_FORMAT formats[2] = { 0 };
     UINT32 numFormats = 0;
     if (session->serverUseLongFormatNames && pngCopy && pngLength > 0) {
@@ -2484,8 +2487,20 @@ bool wim_rdp_clipboard_announce_image(WIMRDPSession* session,
     }
     if (numFormats == 0) {
         pthread_mutex_unlock(&session->channelLock);
+        free(pngCopy);
+        free(dibCopy);
         return false;
     }
+
+    pthread_mutex_lock(&session->clipLock);
+    wim_clear_outgoing_text_locked(session);
+    wim_clear_outgoing_files_locked(session);
+    wim_clear_outgoing_image_locked(session);
+    session->outgoingClipboardPng = pngCopy;
+    session->outgoingClipboardPngLen = pngCopy ? pngLength : 0;
+    session->outgoingClipboardDib = dibCopy;
+    session->outgoingClipboardDibLen = dibCopy ? dibLength : 0;
+    pthread_mutex_unlock(&session->clipLock);
 
     CLIPRDR_FORMAT_LIST list = { 0 };
     list.common.msgType = CB_FORMAT_LIST;
@@ -2501,7 +2516,8 @@ bool wim_rdp_clipboard_announce_image(WIMRDPSession* session,
 bool wim_rdp_clipboard_lock(WIMRDPSession* session, uint32_t clipDataId) {
     if (!session || !atomic_load(&session->clipboardEnabled)) return false;
     pthread_mutex_lock(&session->channelLock);
-    if (!atomic_load(&session->isConnected) || !session->cliprdr ||
+    if (!atomic_load(&session->isConnected) || !session->clipboardReady || !session->cliprdr ||
+        (session->negotiatedClipFlags & CB_CAN_LOCK_CLIPDATA) == 0 ||
         !session->cliprdr->ClientLockClipboardData) {
         pthread_mutex_unlock(&session->channelLock);
         return false;
@@ -2518,7 +2534,8 @@ bool wim_rdp_clipboard_lock(WIMRDPSession* session, uint32_t clipDataId) {
 bool wim_rdp_clipboard_unlock(WIMRDPSession* session, uint32_t clipDataId) {
     if (!session) return false;
     pthread_mutex_lock(&session->channelLock);
-    if (!atomic_load(&session->isConnected) || !session->cliprdr ||
+    if (!atomic_load(&session->isConnected) || !session->clipboardReady || !session->cliprdr ||
+        (session->negotiatedClipFlags & CB_CAN_LOCK_CLIPDATA) == 0 ||
         !session->cliprdr->ClientUnlockClipboardData) {
         pthread_mutex_unlock(&session->channelLock);
         return false;
@@ -2539,7 +2556,7 @@ bool wim_rdp_clipboard_request_file_size(WIMRDPSession* session,
                                          uint32_t clipDataId) {
     if (!session || !atomic_load(&session->clipboardEnabled)) return false;
     pthread_mutex_lock(&session->channelLock);
-    if (!atomic_load(&session->isConnected) || !session->cliprdr ||
+    if (!atomic_load(&session->isConnected) || !session->clipboardReady || !session->cliprdr ||
         !session->cliprdr->ClientFileContentsRequest) {
         pthread_mutex_unlock(&session->channelLock);
         return false;
@@ -2566,7 +2583,7 @@ bool wim_rdp_clipboard_request_file_range(WIMRDPSession* session,
                                           uint32_t clipDataId) {
     if (!session || !atomic_load(&session->clipboardEnabled)) return false;
     pthread_mutex_lock(&session->channelLock);
-    if (!atomic_load(&session->isConnected) || !session->cliprdr ||
+    if (!atomic_load(&session->isConnected) || !session->clipboardReady || !session->cliprdr ||
         !session->cliprdr->ClientFileContentsRequest) {
         pthread_mutex_unlock(&session->channelLock);
         return false;
@@ -2764,37 +2781,39 @@ bool wim_rdp_consume_dirty_framebuffer(WIMRDPSession* session,
 
     pthread_mutex_lock(&session->frameLock);
     atomic_store(&session->frameNotifyPending, false);
-    rdpGdi* gdi = session->rdpCtx->gdi;
     bool ok = false;
-    if (gdi && gdi->primary_buffer && gdi->width > 0 && gdi->height > 0 && gdi->stride > 0 && session->hasDirty) {
-        uint32_t w = (uint32_t)gdi->width;
-        uint32_t h = (uint32_t)gdi->height;
-        bool full = session->forceFullRefresh;
-        uint32_t dx = 0;
-        uint32_t dy = 0;
-        uint32_t dw = w;
-        uint32_t dh = h;
+    if (session->hasDirty) {
+        rdpGdi* gdi = session->rdpCtx->gdi;
+        if (gdi && gdi->primary_buffer && gdi->width > 0 && gdi->height > 0 && gdi->stride > 0) {
+            uint32_t w = (uint32_t)gdi->width;
+            uint32_t h = (uint32_t)gdi->height;
+            bool full = session->forceFullRefresh;
+            uint32_t dx = 0;
+            uint32_t dy = 0;
+            uint32_t dw = w;
+            uint32_t dh = h;
 
-        if (!full) {
-            uint32_t minX = session->dirtyMinX < w ? session->dirtyMinX : 0;
-            uint32_t minY = session->dirtyMinY < h ? session->dirtyMinY : 0;
-            uint32_t maxX = session->dirtyMaxX <= w ? session->dirtyMaxX : w;
-            uint32_t maxY = session->dirtyMaxY <= h ? session->dirtyMaxY : h;
-            if (maxX > minX && maxY > minY) {
-                dx = minX;
-                dy = minY;
-                dw = maxX - minX;
-                dh = maxY - minY;
-            } else {
-                full = true;
+            if (!full) {
+                uint32_t minX = session->dirtyMinX < w ? session->dirtyMinX : 0;
+                uint32_t minY = session->dirtyMinY < h ? session->dirtyMinY : 0;
+                uint32_t maxX = session->dirtyMaxX <= w ? session->dirtyMaxX : w;
+                uint32_t maxY = session->dirtyMaxY <= h ? session->dirtyMaxY : h;
+                if (maxX > minX && maxY > minY) {
+                    dx = minX;
+                    dy = minY;
+                    dw = maxX - minX;
+                    dh = maxY - minY;
+                } else {
+                    full = true;
+                }
             }
+
+            session->hasDirty = false;
+            session->forceFullRefresh = false;
+
+            reader(ctx, gdi->primary_buffer, w, h, gdi->stride, dx, dy, dw, dh, full);
+            ok = true;
         }
-
-        session->hasDirty = false;
-        session->forceFullRefresh = false;
-
-        reader(ctx, gdi->primary_buffer, w, h, gdi->stride, dx, dy, dw, dh, full);
-        ok = true;
     }
     pthread_mutex_unlock(&session->frameLock);
     return ok;

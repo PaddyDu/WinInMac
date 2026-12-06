@@ -9,6 +9,7 @@ public struct PasswordPromptSheet: View {
 
     @State private var password: String = ""
     @State private var rememberInKeychain: Bool = false
+    @State private var hasResolved: Bool = false
     @FocusState private var passwordFocused: Bool
 
     public init(
@@ -45,8 +46,10 @@ public struct PasswordPromptSheet: View {
             HStack {
                 Spacer()
                 Button("取消") {
-                    dismiss()
+                    guard !hasResolved else { return }
+                    hasResolved = true
                     onCancel?()
+                    dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
 
@@ -61,15 +64,18 @@ public struct PasswordPromptSheet: View {
         .padding(20)
         .frame(width: 390)
         .onAppear {
-            passwordFocused = true
+            DispatchQueue.main.async {
+                passwordFocused = true
+            }
         }
     }
 
     private func submitIfNonEmpty() {
-        guard !password.isEmpty else { return }
+        guard !hasResolved, !password.isEmpty else { return }
+        hasResolved = true
         let entered = password
         let remember = rememberInKeychain
-        dismiss()
         onSubmit(entered, remember)
+        dismiss()
     }
 }

@@ -66,4 +66,55 @@ final class CertificateTrustStoreTests: XCTestCase {
             XCTFail("Expected mismatch when empty fingerprint is evaluated against trusted host")
         }
     }
+
+    func testCorruptTrustStoreIsBackedUpInsteadOfSilentlyWiped() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wininmac-cert-corrupt-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let storeURL = dir.appendingPathComponent("trusted_certs.json")
+        try Data("{ invalid json".utf8).write(to: storeURL)
+
+        let store = CertificateTrustStore(fileURL: storeURL)
+        XCTAssertEqual(store.evaluate(host: "10.0.0.1", port: 3389, fingerprint: "AA:BB"), .unknown)
+
+        let files = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        XCTAssertTrue(files.contains { $0.hasPrefix("trusted_certs.json.corrupt-") })
+    }
+
+    func testTransientReadErrorRecoversOnEvaluateAndRemove() throws {
+        guard geteuid() != 0 else { return }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wininmac-cert-io-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let storeURL = dir.appendingPathComponent("trusted_certs.json")
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storeURL.path)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let initial = CertificateTrustStore(fileURL: storeURL)
+        initial.trust(
+            host: "192.168.1.99",
+            port: 3389,
+            commonName: "HOST-99",
+            subject: "CN=HOST-99",
+            issuer: "CN=HOST-99",
+            fingerprint: "AA:11:22"
+        )
+
+        // Make file unreadable during init, then restore readability
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: storeURL.path)
+        let recovering = CertificateTrustStore(fileURL: storeURL)
+        XCTAssertEqual(recovering.evaluate(host: "192.168.1.99", port: 3389, fingerprint: "AA:11:22"), .unknown)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storeURL.path)
+        XCTAssertEqual(recovering.evaluate(host: "192.168.1.99", port: 3389, fingerprint: "AA:11:22"), .trusted)
+
+        // Removal after recovery must persist cleanly (must not resurrect removed entry)
+        recovering.remove(host: "192.168.1.99", port: 3389)
+        let finalCheck = CertificateTrustStore(fileURL: storeURL)
+        XCTAssertEqual(finalCheck.evaluate(host: "192.168.1.99", port: 3389, fingerprint: "AA:11:22"), .unknown)
+    }
 }

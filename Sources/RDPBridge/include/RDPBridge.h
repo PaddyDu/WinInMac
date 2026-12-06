@@ -189,7 +189,10 @@ void wim_rdp_disconnect(WIMRDPSession* session);
 bool wim_rdp_send_monitor_layout(WIMRDPSession* session,
                                  uint32_t width,
                                  uint32_t height,
-                                 uint32_t desktopScaleFactor);
+                                 uint32_t desktopScaleFactor,
+                                 uint32_t* outSentWidth,
+                                 uint32_t* outSentHeight,
+                                 uint32_t* outSentScaleFactor);
 
 void wim_rdp_set_clipboard_enabled(WIMRDPSession* session, bool enabled);
 bool wim_rdp_clipboard_announce_utf16(WIMRDPSession* session,

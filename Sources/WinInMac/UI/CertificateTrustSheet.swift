@@ -25,6 +25,7 @@ public struct CertificateTrustSheet: View {
                 Text("该主机的服务器证书与此前信任的指纹不一致。如果目标电脑近期未重装系统或更换证书，这可能是中间人攻击的信号。")
                     .font(.callout)
                     .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
@@ -32,6 +33,7 @@ public struct CertificateTrustSheet: View {
                 Text("首次连接到此主机或系统尚未信任该证书，请核对下方 SHA-256 指纹后决定是否信任。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             VStack(alignment: .leading, spacing: 8) {
@@ -85,6 +87,7 @@ public struct CertificateTrustSheet: View {
                 .foregroundStyle(.secondary)
             Text(value.isEmpty ? "—" : value)
                 .font(monospaced ? .caption.monospaced() : .callout)
+                .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
         }
     }

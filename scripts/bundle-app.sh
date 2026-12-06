@@ -139,6 +139,14 @@ for lib in "$FRAMEWORKS_DIR"/*.dylib; do
   TARGETS+=("$lib")
 done
 
+target_major="${DEPLOYMENT_TARGET%%.*}"
+if [[ "$DEPLOYMENT_TARGET" == *.* ]]; then
+  target_minor="${DEPLOYMENT_TARGET#*.}"
+  target_minor="${target_minor%%.*}"
+else
+  target_minor="0"
+fi
+
 for target in "${TARGETS[@]}"; do
   name="$(basename "$target")"
 
@@ -148,9 +156,13 @@ for target in "${TARGETS[@]}"; do
     exit 1
   fi
   major="${minos%%.*}"
-  minor="${minos#*.}"
-  minor="${minor%%.*}"
-  if (( major > 14 || (major == 14 && minor > 0) )); then
+  if [[ "$minos" == *.* ]]; then
+    minor="${minos#*.}"
+    minor="${minor%%.*}"
+  else
+    minor="0"
+  fi
+  if (( major > target_major || (major == target_major && minor > target_minor) )); then
     echo "Error: $name has minos $minos (> $DEPLOYMENT_TARGET)" >&2
     exit 1
   fi
@@ -197,6 +209,13 @@ if ! otool -l "$BIN_PATH" | grep -A2 'cmd LC_RPATH' | grep -q '@executable_path/
   echo "Error: $BIN_PATH is missing @executable_path/../Frameworks rpath" >&2
   exit 1
 fi
+
+while IFS= read -r res_file; do
+  if file -b "$res_file" | grep -q "Mach-O"; then
+    echo "Error: unexpected Mach-O binary in Contents/Resources: $res_file" >&2
+    exit 1
+  fi
+done < <(find "$APP_OUT/Contents/Resources" -type f)
 
 echo "==> Creating DMG..."
 DMG_STAGING="$BUILD_DIR/dmg-staging"

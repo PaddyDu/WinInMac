@@ -149,6 +149,7 @@ cmake -S "$FREERDP_SRC" -B "$FREERDP_BUILD" -G Ninja \
   -DCMAKE_CXX_FLAGS="-Werror=unguarded-availability-new" \
   -DCMAKE_REQUIRED_FLAGS="-Werror=unguarded-availability-new" \
   -DCMAKE_REQUIRED_LINK_OPTIONS="-Wl,-no_weak_imports" \
+  -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-no_weak_imports" \
   -DWINPR_HAVE_PIPE2=OFF \
   -DWITH_CLIENT=ON \
   -DWITH_CLIENT_COMMON=ON \
@@ -235,6 +236,14 @@ for macro in WITH_APPLE_VIDEOTOOLBOX WITH_GFX_H264 WITH_MACAUDIO; do
   fi
 done
 
+target_major="${DEPLOYMENT_TARGET%%.*}"
+if [[ "$DEPLOYMENT_TARGET" == *.* ]]; then
+  target_minor="${DEPLOYMENT_TARGET#*.}"
+  target_minor="${target_minor%%.*}"
+else
+  target_minor="0"
+fi
+
 for lib in "$PREFIX/lib/"*.dylib; do
   [[ -e "$lib" && ! -L "$lib" ]] || continue
   minos="$(vtool -show-build "$lib" | awk '/minos/{print $2; exit}')"
@@ -243,9 +252,13 @@ for lib in "$PREFIX/lib/"*.dylib; do
     exit 1
   fi
   major="${minos%%.*}"
-  minor="${minos#*.}"
-  minor="${minor%%.*}"
-  if (( major > 14 || (major == 14 && minor > 0) )); then
+  if [[ "$minos" == *.* ]]; then
+    minor="${minos#*.}"
+    minor="${minor%%.*}"
+  else
+    minor="0"
+  fi
+  if (( major > target_major || (major == target_major && minor > target_minor) )); then
     echo "Error: $lib targets macOS $minos (> $DEPLOYMENT_TARGET)" >&2
     exit 1
   fi

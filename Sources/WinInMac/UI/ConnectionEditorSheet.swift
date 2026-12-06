@@ -19,6 +19,7 @@ public struct ConnectionEditorSheet: View {
     @State private var audioEnabled: Bool
     @State private var sharedFolderPath: String?
     @State private var validationError: String?
+    @FocusState private var initialFieldFocused: Bool
 
     public init(
         existingProfile: ConnectionProfile?,
@@ -44,6 +45,7 @@ public struct ConnectionEditorSheet: View {
             Form {
                 Section("连接目标") {
                     TextField("显示名称（可选）", text: $name, prompt: Text("例如：办公室台式机"))
+                        .focused($initialFieldFocused)
                     TextField("主机或 IP", text: $host, prompt: Text("192.168.1.100 或 pc.local"))
                     TextField("端口", text: $portText)
                     TextField("用户名", text: $username, prompt: Text("Administrator 或 DOMAIN\\user"))
@@ -104,16 +106,23 @@ public struct ConnectionEditorSheet: View {
                         .fixedSize()
                     }
                 }
-
-                if let validationError {
-                    Section {
-                        Text(validationError)
-                            .foregroundStyle(.red)
-                            .font(.callout)
-                    }
-                }
             }
             .formStyle(.grouped)
+
+            if let validationError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text(validationError)
+                        .foregroundStyle(.red)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+                .background(Color.red.opacity(0.08))
+            }
 
             Divider()
 
@@ -133,6 +142,13 @@ public struct ConnectionEditorSheet: View {
             .padding(16)
         }
         .frame(width: 480, height: (savePassword ? 670 : 630) + (validationError != nil ? 44 : 0))
+        .onAppear {
+            if existingProfile == nil {
+                DispatchQueue.main.async {
+                    initialFieldFocused = true
+                }
+            }
+        }
     }
 
     private var sharedFolderSummaryTitle: String {

@@ -49,6 +49,7 @@ public final class DockProxyManager {
         var lastIconPath: String = ""
         var lastWindowsSignature: String = ""
         var pendingIcon: (image: CGImage, revision: Int)?
+        var coldLaunchGraceUntil: Date?
     }
 
     private var managedProxies: [ProxyKey: ManagedProxy] = [:]
@@ -133,17 +134,25 @@ public final class DockProxyManager {
             syncSingleApp(profile: profile, snapshot: snapshot, key: key)
         }
 
-        // Schedule delayed teardown for tracked proxies that currently have 0 visible windows.
+        // Schedule delayed teardown for tracked proxies that currently have 0 visible windows,
+        // respecting any active cold-launch grace deadline so slower apps finish starting.
         let profileKeys = managedProxies.keys.filter { $0.profileID == profile.id && !activeKeys.contains($0) }
         for key in profileKeys where pendingTerminations[key] == nil {
+            let remainingGrace = managedProxies[key]?.coldLaunchGraceUntil?.timeIntervalSinceNow ?? 0
+            let delay = max(1.5, remainingGrace + 0.5)
             let item = DispatchWorkItem { [weak self] in
-                Task { @MainActor in
-                    self?.pendingTerminations.removeValue(forKey: key)
-                    self?.terminateProxy(for: key)
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.pendingTerminations.removeValue(forKey: key)
+                    if var state = self.managedProxies[key] {
+                        state.coldLaunchGraceUntil = nil
+                        self.managedProxies[key] = state
+                    }
+                    self.terminateProxy(for: key)
                 }
             }
             pendingTerminations[key] = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
         }
     }
 
@@ -162,8 +171,31 @@ public final class DockProxyManager {
             }
         var state = managedProxies[key] ?? ManagedProxy(bundleID: bundleID, bundleURL: bundleURL)
         state.runningApp = running
+        let newDeadline = Date().addingTimeInterval(15.0)
+        if let existing = state.coldLaunchGraceUntil {
+            state.coldLaunchGraceUntil = max(existing, newDeadline)
+        } else {
+            state.coldLaunchGraceUntil = newDeadline
+        }
+        if let pending = pendingTerminations.removeValue(forKey: key) {
+            pending.cancel()
+        }
         managedProxies[key] = state
         postHostEvent(action: "attachHost", profileID: profile.id, appKey: appKey, iconPath: state.lastIconPath)
+    }
+
+    public func replayStateForReadyProxy(profileID: UUID, appKey: String) {
+        let key = ProxyKey(profileID: profileID, appKey: appKey)
+        guard let state = managedProxies[key] else { return }
+        postHostEvent(action: "attachHost", profileID: profileID, appKey: appKey, iconPath: state.lastIconPath)
+        if !state.lastWindowsSignature.isEmpty {
+            postHostEvent(
+                action: "stateUpdated",
+                profileID: profileID,
+                appKey: appKey,
+                windowsJson: state.lastWindowsSignature
+            )
+        }
     }
 
     public func terminateWaitingColdLaunchProxy(profileID: UUID, appKey: String, pid: pid_t?) {
@@ -175,6 +207,22 @@ public final class DockProxyManager {
            !running.isTerminated,
            running.bundleIdentifier?.hasPrefix(Self.proxyBundleIdentifierPrefix) == true {
             terminateRunningProxyApp(running, profileID: profileID, appKey: appKey, immediately: true)
+        }
+    }
+
+    public func terminateDuplicateWaitingProxy(profileID: UUID, appKey: String, pid: pid_t) {
+        guard pid > 0 else { return }
+        postHostEvent(action: "terminate", profileID: profileID, appKey: appKey, targetPID: pid)
+        if let running = NSRunningApplication(processIdentifier: pid),
+           !running.isTerminated,
+           running.bundleIdentifier?.hasPrefix(Self.proxyBundleIdentifierPrefix) == true {
+            terminateRunningProxyApp(
+                running,
+                profileID: profileID,
+                appKey: appKey,
+                immediately: true,
+                targetPID: pid
+            )
         }
     }
 
@@ -377,6 +425,7 @@ public final class DockProxyManager {
         let bundleURL = resolveBundleURL(profile: profile, app: snapshot.app, bundleID: bundleID)
 
         var state = managedProxies[key] ?? ManagedProxy(bundleID: bundleID, bundleURL: bundleURL)
+        state.coldLaunchGraceUntil = nil
         let needsIconUpdate = state.lastIconRevision != snapshot.iconRevision
         let existingRunning = state.runningApp?.isTerminated == false
             ? state.runningApp
@@ -650,12 +699,13 @@ public final class DockProxyManager {
         profileID: UUID?,
         appKey: String?,
         immediately: Bool,
-        synchronousOnly: Bool = false
+        synchronousOnly: Bool = false,
+        targetPID: pid_t? = nil
     ) {
         guard !app.isTerminated else { return }
         markProxyTerminating(pid: app.processIdentifier)
         if let profileID, let appKey, !appKey.isEmpty {
-            postHostEvent(action: "terminate", profileID: profileID, appKey: appKey)
+            postHostEvent(action: "terminate", profileID: profileID, appKey: appKey, targetPID: targetPID)
         }
         if synchronousOnly {
             app.terminate()
@@ -702,12 +752,16 @@ public final class DockProxyManager {
         profileID: UUID,
         appKey: String,
         iconPath: String? = nil,
-        windowsJson: String? = nil
+        windowsJson: String? = nil,
+        targetPID: pid_t? = nil
     ) {
         var userInfo: [AnyHashable: Any] = [
             "action": action,
             "hostPID": String(getpid())
         ]
+        if let targetPID, targetPID > 0 {
+            userInfo["targetPID"] = Int(targetPID)
+        }
         if let iconPath, !iconPath.isEmpty {
             userInfo["iconPath"] = iconPath
         }
@@ -1061,6 +1115,10 @@ public final class DockProxyHostBridge: ObservableObject {
     }
 
     private func handleProxyEvent(_ event: ExtractedProxyEvent) {
+        if event.action == "proxyReady" {
+            DockProxyManager.shared.replayStateForReadyProxy(profileID: event.profileID, appKey: event.appKey)
+            return
+        }
         guard let store, let windowManager else { return }
 
         let matchedProfile = store.profiles.first(where: { $0.id == event.profileID })
@@ -1086,14 +1144,20 @@ public final class DockProxyHostBridge: ObservableObject {
 
         case .focusRailApp:
             guard let coordinator = windowManager.activeRailCoordinators[event.profileID] else { return }
+            windowManager.suppressNextDesktopActivationRestore()
             NSApp.activate(ignoringOtherApps: true)
             coordinator.focusApp(appKey: event.appKey, specificWindowId: event.windowId)
 
         case .focusOrLaunchInRail:
             guard let coordinator = windowManager.activeRailCoordinators[event.profileID] else { return }
+            windowManager.suppressNextDesktopActivationRestore()
             NSApp.activate(ignoringOtherApps: true)
-            if event.action == "launch", coordinator.hasVisibleWindow(forAppKey: event.appKey) {
-                coordinator.focusApp(appKey: event.appKey, specificWindowId: nil)
+            if event.action == "launch", coordinator.hasActiveOrPendingLaunch(forAppKey: event.appKey) {
+                if coordinator.hasVisibleWindow(forAppKey: event.appKey) {
+                    coordinator.focusApp(appKey: event.appKey, specificWindowId: nil)
+                } else {
+                    coordinator.focusMostRecentWindow()
+                }
             } else {
                 coordinator.launchAdditionalApp(fallbackApp, rememberInHistory: true)
             }
@@ -1129,17 +1193,24 @@ public final class DockProxyHostBridge: ObservableObject {
         if profile.savePassword,
            let saved = try? KeychainStore.shared.loadPassword(for: profile.id),
            !saved.isEmpty {
+            windowManager.suppressNextDesktopActivationRestore()
             NSApp.activate(ignoringOtherApps: true)
             windowManager.openRemoteApp(profile: profile, password: saved, app: resolvedApp, rememberInHistory: true) { updated in
                 store.update(updated)
             }
             DockProxyManager.shared.attachColdLaunchedProxy(profile: profile, app: resolvedApp, pid: proxyPID)
         } else {
-            DockProxyManager.shared.attachColdLaunchedProxy(profile: profile, app: resolvedApp, pid: proxyPID)
             activateControlCenterWindow()
             if let existing = pendingPasswordLaunch,
                existing.profile.id == profile.id,
                existing.app.stableAppKey == resolvedApp.stableAppKey {
+                if let proxyPID, existing.proxyPID != proxyPID {
+                    DockProxyManager.shared.terminateDuplicateWaitingProxy(
+                        profileID: profile.id,
+                        appKey: resolvedApp.stableAppKey,
+                        pid: proxyPID
+                    )
+                }
                 return
             }
             pendingPasswordLaunch = PendingDockLaunchRequest(profile: profile, app: resolvedApp, proxyPID: proxyPID)
@@ -1147,13 +1218,6 @@ public final class DockProxyHostBridge: ObservableObject {
     }
 
     private func activateControlCenterWindow() {
-        NSApp.activate(ignoringOtherApps: true)
-        for win in NSApp.windows where win.title == "WinInMac" && !(win.windowController is RemoteSessionWindowController) && !win.className.contains("RailNativeWindow") {
-            if win.isMiniaturized {
-                win.deminiaturize(nil)
-            }
-            win.makeKeyAndOrderFront(nil)
-            return
-        }
+        SessionWindowManager.shared.openControlCenter()
     }
 }

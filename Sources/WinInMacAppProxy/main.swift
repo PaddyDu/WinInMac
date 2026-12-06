@@ -30,10 +30,12 @@ private final class AppProxyDelegate: NSObject, NSApplicationDelegate {
 
     private var hostedByPID: pid_t?
     private var hasAttachedHost = false
+    private var didSendInitialLaunch = false
     private var allowTerminate = false
     private var openWindows: [DockWindowItem] = []
     private var hostExitSource: DispatchSourceProcess?
     private var coldLaunchTimeoutWorkItem: DispatchWorkItem?
+    private var initialLaunchFallbackWorkItem: DispatchWorkItem?
     private var quitFallbackWorkItem: DispatchWorkItem?
     private var hostReadyObserver: NSObjectProtocol?
     private var hostEventObserver: NSObjectProtocol?
@@ -75,12 +77,19 @@ private final class AppProxyDelegate: NSObject, NSApplicationDelegate {
         if let pid = hostedByPID {
             hasAttachedHost = true
             monitorHostProcess(pid: pid)
+            postEventToHost(action: "proxyReady")
         } else {
             initiateColdLaunch()
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        coldLaunchTimeoutWorkItem?.cancel()
+        coldLaunchTimeoutWorkItem = nil
+        initialLaunchFallbackWorkItem?.cancel()
+        initialLaunchFallbackWorkItem = nil
+        quitFallbackWorkItem?.cancel()
+        quitFallbackWorkItem = nil
         if let obs = hostEventObserver {
             DistributedNotificationCenter.default().removeObserver(obs)
             hostEventObserver = nil
@@ -252,6 +261,21 @@ private final class AppProxyDelegate: NSObject, NSApplicationDelegate {
             }
 
         case "terminate":
+            let requestedPID: Int32? = {
+                if let intVal = info["targetPID"] as? Int {
+                    return Int32(intVal)
+                }
+                if let pidVal = info["targetPID"] as? Int32 {
+                    return pidVal
+                }
+                if let strVal = info["targetPID"] as? String {
+                    return Int32(strVal)
+                }
+                return nil
+            }()
+            if let requestedPID, requestedPID > 0, requestedPID != getpid() {
+                return
+            }
             allowTerminate = true
             quitFallbackWorkItem?.cancel()
             NSApp.terminate(nil)
@@ -261,13 +285,22 @@ private final class AppProxyDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func sendInitialLaunchOnce() {
+        guard !didSendInitialLaunch else { return }
+        didSendInitialLaunch = true
+        initialLaunchFallbackWorkItem?.cancel()
+        initialLaunchFallbackWorkItem = nil
+        postEventToHost(action: "launch")
+    }
+
     private func initiateColdLaunch() {
         armColdLaunchTimeout()
+        didSendInitialLaunch = false
 
         if let runningHost = currentRunningHostApp() {
             hostedByPID = runningHost.processIdentifier
             monitorHostProcess(pid: runningHost.processIdentifier)
-            postEventToHost(action: "launch")
+            sendInitialLaunchOnce()
             return
         }
 
@@ -290,7 +323,7 @@ private final class AppProxyDelegate: NSObject, NSApplicationDelegate {
                 self.hostedByPID = running.processIdentifier
                 self.monitorHostProcess(pid: running.processIdentifier)
             }
-            self.postEventToHost(action: "launch")
+            self.sendInitialLaunchOnce()
         }
 
         let config = NSWorkspace.OpenConfiguration()
@@ -310,10 +343,13 @@ private final class AppProxyDelegate: NSObject, NSApplicationDelegate {
                     self.monitorHostProcess(pid: app.processIdentifier)
                 }
                 // Fallback trigger in case host finished launching before observer attached.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                self.initialLaunchFallbackWorkItem?.cancel()
+                let fallback = DispatchWorkItem { [weak self] in
                     guard let self, !self.hasAttachedHost else { return }
-                    self.postEventToHost(action: "launch")
+                    self.sendInitialLaunchOnce()
                 }
+                self.initialLaunchFallbackWorkItem = fallback
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: fallback)
             }
         }
     }

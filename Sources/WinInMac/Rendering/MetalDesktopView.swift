@@ -93,6 +93,9 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
     private var trackingArea: NSTrackingArea?
     private var remoteCursorState: RemoteCursorState = .defaultArrow
     private var isMouseInside: Bool = false
+    private var hasUnpresentedFrame: Bool = false
+    private var retryDrawWorkItem: DispatchWorkItem?
+    nonisolated(unsafe) private var occlusionObserver: NSObjectProtocol?
 
     private struct QuadUniforms {
         var scale: SIMD2<Float>
@@ -112,6 +115,37 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
         super.init(coder: coder)
         self.device = device
         configureMetal(device: device)
+    }
+
+    deinit {
+        retryDrawWorkItem?.cancel()
+        if let occlusionObserver {
+            NotificationCenter.default.removeObserver(occlusionObserver)
+        }
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let occlusionObserver {
+            NotificationCenter.default.removeObserver(occlusionObserver)
+            self.occlusionObserver = nil
+        }
+        guard let window else { return }
+        layer?.contentsScale = window.backingScaleFactor
+        occlusionObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self,
+                      self.hasUnpresentedFrame,
+                      self.window?.occlusionState.contains(.visible) == true else {
+                    return
+                }
+                self.needsDisplay = true
+            }
+        }
     }
 
     private func configureMetal(device: MTLDevice?) {
@@ -163,9 +197,36 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
     public func updateRemoteCursor(_ state: RemoteCursorState) {
         remoteCursorState = state
         window?.invalidateCursorRects(for: self)
-        if isMouseInside && window?.isKeyWindow == true {
+        if isMouseInside && window?.isKeyWindow == true && !isPointerOverSiblingOverlay() {
             applyCurrentCursor()
         }
+    }
+
+    public func resetRemoteCursorToDefault() {
+        remoteCursorState = .defaultArrow
+        window?.invalidateCursorRects(for: self)
+        if isMouseInside && window?.isKeyWindow == true {
+            NSCursor.arrow.set()
+        }
+    }
+
+    public func syncCapsLockState(_ isOn: Bool) {
+        shortcutTranslator.syncCapsLockState(isOn)
+    }
+
+    private func isPointerOverSiblingOverlay() -> Bool {
+        guard let window, let contentView = window.contentView else { return false }
+        let pointInWindow = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+        let pointInContent = contentView.convert(pointInWindow, from: nil)
+        guard let hit = contentView.hitTest(pointInContent) else { return false }
+        return hit !== self && !hit.isDescendant(of: self)
+    }
+
+    private func isEventOverSiblingOverlay(_ event: NSEvent) -> Bool {
+        guard let contentView = window?.contentView else { return false }
+        let pointInContent = contentView.convert(event.locationInWindow, from: nil)
+        guard let hit = contentView.hitTest(pointInContent) else { return false }
+        return hit !== self && !hit.isDescendant(of: self)
     }
 
     private var activeCursorObject: NSCursor {
@@ -188,11 +249,19 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
     }
 
     public override func cursorUpdate(with event: NSEvent) {
+        if isEventOverSiblingOverlay(event) {
+            NSCursor.arrow.set()
+            return
+        }
         applyCurrentCursor()
     }
 
     public override func mouseEntered(with event: NSEvent) {
         isMouseInside = true
+        if isEventOverSiblingOverlay(event) {
+            NSCursor.arrow.set()
+            return
+        }
         applyCurrentCursor()
     }
 
@@ -206,6 +275,10 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
         if let scale = window?.backingScaleFactor {
             layer?.contentsScale = scale
         }
+        if texture != nil {
+            hasUnpresentedFrame = true
+            needsDisplay = true
+        }
     }
 
     // MARK: - Framebuffer Upload
@@ -216,22 +289,51 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
 
     nonisolated public func markFrameDirty() {
         DispatchQueue.main.async { [weak self] in
-            self?.needsDisplay = true
+            guard let self else { return }
+            self.hasUnpresentedFrame = true
+            self.needsDisplay = true
         }
     }
 
     public func clearFrame() {
         sessionHolder.set(nil)
+        remoteCursorState = .defaultArrow
+        window?.invalidateCursorRects(for: self)
+        retryDrawWorkItem?.cancel()
+        retryDrawWorkItem = nil
         DispatchQueue.main.async { [weak self] in
             self?.texture = nil
             self?.currentRemoteSize = .zero
+            self?.hasUnpresentedFrame = false
             self?.needsDisplay = true
         }
+    }
+
+    private func scheduleDeferredRedraw() {
+        guard retryDrawWorkItem == nil,
+              hasUnpresentedFrame,
+              window?.isVisible == true,
+              window?.isMiniaturized == false,
+              window?.occlusionState.contains(.visible) == true else {
+            return
+        }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.retryDrawWorkItem = nil
+            if self.hasUnpresentedFrame {
+                self.needsDisplay = true
+            }
+        }
+        retryDrawWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.016, execute: item)
     }
 
     // MARK: - MTKViewDelegate
 
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        if size.width > 0 && size.height > 0 && texture != nil {
+            hasUnpresentedFrame = true
+        }
         needsDisplay = true
     }
 
@@ -243,16 +345,18 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
               let drawable = currentDrawable,
               let descriptor = currentRenderPassDescriptor,
               let commandBuffer = commandQueue.makeCommandBuffer() else {
-            let uploaded = uploadPendingTextureIfNeeded(into: nil)
-            if uploaded && hasValidSize && window?.isVisible == true && window?.isMiniaturized == false {
-                DispatchQueue.main.async { [weak self] in
-                    self?.needsDisplay = true
-                }
+            if uploadPendingTextureIfNeeded(into: nil) {
+                hasUnpresentedFrame = true
+            }
+            if hasValidSize {
+                scheduleDeferredRedraw()
             }
             return
         }
 
-        _ = uploadPendingTextureIfNeeded(into: commandBuffer)
+        if uploadPendingTextureIfNeeded(into: commandBuffer) {
+            hasUnpresentedFrame = true
+        }
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
             commandBuffer.commit()
@@ -280,6 +384,9 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
         encoder.endEncoding()
         commandBuffer.present(drawable)
         commandBuffer.commit()
+        hasUnpresentedFrame = false
+        retryDrawWorkItem?.cancel()
+        retryDrawWorkItem = nil
     }
 
     @discardableResult
@@ -493,6 +600,10 @@ public final class MetalDesktopView: MTKView, MTKViewDelegate {
     }
 
     public override func mouseMoved(with event: NSEvent) {
+        if isEventOverSiblingOverlay(event) {
+            NSCursor.arrow.set()
+            return
+        }
         sendMouse(event: event, flags: RDPPointerFlags.move)
     }
 

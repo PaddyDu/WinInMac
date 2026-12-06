@@ -30,12 +30,23 @@ public enum ClipboardTextCodec {
         let usableCount = data.count - (data.count % 2)
         guard usableCount > 0 else { return "" }
 
-        let slice = data.prefix(usableCount)
-        guard var decoded = String(data: slice, encoding: .utf16LittleEndian) else {
-            return nil
+        // Scan 2-byte code units for UTF-16LE NUL first so trailing uninitialized slack (e.g. unpaired surrogates)
+        // in Windows GlobalAlloc clipboard buffers never causes full-buffer decoding to fail.
+        var stringByteCount = usableCount
+        var offset = data.startIndex
+        let end = data.startIndex + usableCount
+        while offset + 1 < end {
+            if data[offset] == 0x00 && data[offset + 1] == 0x00 {
+                stringByteCount = offset - data.startIndex
+                break
+            }
+            offset += 2
         }
-        if let nulIndex = decoded.firstIndex(of: "\0") {
-            decoded = String(decoded[..<nulIndex])
+        guard stringByteCount > 0 else { return "" }
+
+        let slice = data.prefix(stringByteCount)
+        guard let decoded = String(data: slice, encoding: .utf16LittleEndian) else {
+            return nil
         }
         return decoded.replacingOccurrences(of: "\r\n", with: "\n")
     }

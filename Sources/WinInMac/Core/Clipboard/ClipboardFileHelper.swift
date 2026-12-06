@@ -105,6 +105,13 @@ public enum ClipboardFileHelper {
 
         func appendEntry(url: URL, relPosixPath: String, isDir: Bool, fileSize: UInt64, modTimeSec: UInt64) {
             guard results.count < maxEntries else { return }
+            let components = relPosixPath.split(separator: "/", omittingEmptySubsequences: false)
+            guard !components.isEmpty,
+                  components.allSatisfy({ comp in
+                      !comp.isEmpty && comp != "." && comp != ".." && !comp.contains("\\")
+                  }) else {
+                return
+            }
             let winPath = relPosixPath.replacingOccurrences(of: "/", with: "\\")
             guard !winPath.isEmpty,
                   winPath.utf16.count <= maxWindowsRelativePathUTF16Length,

@@ -31,6 +31,11 @@ public final class ShortcutTranslator {
         let ctrl = modifiers.contains(.control)
         let opt = modifiers.contains(.option)
 
+        // Fn+F (Globe+F) -> macOS native fullscreen toggle on Apple Silicon
+        if modifiers.contains(.function) && !cmd && !ctrl && !opt && !modifiers.contains(.shift) && Int(keyCode) == kVK_ANSI_F {
+            return true
+        }
+
         guard cmd else { return false }
 
         // Control+Command+F -> macOS native fullscreen
@@ -73,52 +78,67 @@ public final class ShortcutTranslator {
         let opt = modifiers.contains(.option)
         let shift = modifiers.contains(.shift)
 
+        let releases = reconcileStaleModifiers(for: modifiers)
+
         if cmd {
+            activeModifierFlags = modifiers
             if shortcutMappingEnabled && !ctrl && !opt {
                 if let mapped = mappedCommandShortcut(keyCode: keyCode, shift: shift) {
-                    return .handled(mapped)
+                    return .handled(releases + mapped)
                 }
             }
             // Swallow unmapped Command combinations so they don't leak raw letters to Windows
-            return .ignored
+            return releases.isEmpty ? .ignored : .handled(releases)
         }
 
         if shortcutMappingEnabled && !ctrl && opt {
             if let mapped = mappedOptionShortcut(keyCode: keyCode, shift: shift) {
-                return .handled(mapped)
+                activeModifierFlags = modifiers
+                return .handled(releases + mapped)
             }
         }
 
         guard let scancode = ScancodeMapper.scancode(forMacKeyCode: keyCode) else {
-            return .ignored
+            activeModifierFlags = modifiers
+            return releases.isEmpty ? .ignored : .handled(releases)
         }
 
-        var events: [RDPKeyEvent] = []
-        let syncChecks: [(NSEvent.ModifierFlags, RDPScancode, RDPScancode)] = [
+        var events = releases
+        let downChecks: [(NSEvent.ModifierFlags, RDPScancode, RDPScancode)] = [
             (.shift, .lShift, .rShift),
             (.control, .lCtrl, .rCtrl),
             (.option, .lAlt, .rAlt)
         ]
-        for (flag, leftScan, rightScan) in syncChecks {
-            if modifiers.contains(flag) {
-                if !pressedScancodes.contains(leftScan) &&
-                    !pressedScancodes.contains(rightScan) {
-                    pressedScancodes.insert(leftScan)
-                    events.append(RDPKeyEvent(scancode: leftScan, isDown: true))
-                }
-            } else {
-                if pressedScancodes.remove(leftScan) != nil {
-                    events.append(RDPKeyEvent(scancode: leftScan, isDown: false))
-                }
-                if pressedScancodes.remove(rightScan) != nil {
-                    events.append(RDPKeyEvent(scancode: rightScan, isDown: false))
-                }
+        for (flag, leftScan, rightScan) in downChecks {
+            if modifiers.contains(flag) &&
+                !pressedScancodes.contains(leftScan) &&
+                !pressedScancodes.contains(rightScan) {
+                pressedScancodes.insert(leftScan)
+                events.append(RDPKeyEvent(scancode: leftScan, isDown: true))
             }
         }
         activeModifierFlags = modifiers
         pressedScancodes.insert(scancode)
         events.append(RDPKeyEvent(scancode: scancode, isDown: true))
         return .handled(events)
+    }
+
+    private func reconcileStaleModifiers(for modifiers: NSEvent.ModifierFlags) -> [RDPKeyEvent] {
+        var events: [RDPKeyEvent] = []
+        let checks: [(NSEvent.ModifierFlags, RDPScancode, RDPScancode)] = [
+            (.shift, .lShift, .rShift),
+            (.control, .lCtrl, .rCtrl),
+            (.option, .lAlt, .rAlt)
+        ]
+        for (flag, leftScan, rightScan) in checks where !modifiers.contains(flag) {
+            if pressedScancodes.remove(leftScan) != nil {
+                events.append(RDPKeyEvent(scancode: leftScan, isDown: false))
+            }
+            if pressedScancodes.remove(rightScan) != nil {
+                events.append(RDPKeyEvent(scancode: rightScan, isDown: false))
+            }
+        }
+        return events
     }
 
     public func handleKeyUp(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> KeyAction {
@@ -197,6 +217,15 @@ public final class ShortcutTranslator {
 
         activeModifierFlags = modifiers
         return events
+    }
+
+    /// Synchronizes tracked CapsLock state (e.g. on focus-in) so the next CapsLock toggle isn't missed.
+    public func syncCapsLockState(_ isOn: Bool) {
+        if isOn {
+            activeModifierFlags.insert(.capsLock)
+        } else {
+            activeModifierFlags.remove(.capsLock)
+        }
     }
 
     /// Generates key-up events for every tracked key plus all standard Windows modifier scancodes.

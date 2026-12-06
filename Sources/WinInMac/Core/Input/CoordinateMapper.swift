@@ -54,19 +54,30 @@ public enum CoordinateMapper {
         return (remoteX, remoteY)
     }
 
+    /// Computes the effective Windows DesktopScaleFactor (100 or 200) for the given macOS backing scale.
+    public static func effectiveDesktopScaleFactor(
+        backingScaleFactor: CGFloat,
+        retinaEnabled: Bool
+    ) -> Int {
+        (retinaEnabled && backingScaleFactor >= 2.0) ? 200 : 100
+    }
+
     /// Clamps and rounds requested desktop dimensions to valid even RDP bounds [200, 8192].
     public static func normalizeRemoteDimensions(
         logicalSize: CGSize,
         backingScaleFactor: CGFloat,
         retinaEnabled: Bool
     ) -> (width: Int, height: Int, desktopScaleFactor: Int) {
-        let effectiveScale: CGFloat = (retinaEnabled && backingScaleFactor >= 2.0) ? 2.0 : 1.0
+        let scaleFactor = effectiveDesktopScaleFactor(
+            backingScaleFactor: backingScaleFactor,
+            retinaEnabled: retinaEnabled
+        )
+        let effectiveScale: CGFloat = (scaleFactor >= 200) ? 2.0 : 1.0
         let rawWidth = Int((logicalSize.width * effectiveScale).rounded())
         let rawHeight = Int((logicalSize.height * effectiveScale).rounded())
 
         let clampedWidth = min(max(rawWidth, 200), 8192) & ~1
         let clampedHeight = min(max(rawHeight, 200), 8192) & ~1
-        let scaleFactor = (effectiveScale >= 2.0) ? 200 : 100
 
         return (max(200, clampedWidth), max(200, clampedHeight), scaleFactor)
     }

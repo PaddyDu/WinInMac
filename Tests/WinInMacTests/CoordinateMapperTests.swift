@@ -54,4 +54,23 @@ final class CoordinateMapperTests: XCTestCase {
         XCTAssertEqual(nonRetina.height, 800)
         XCTAssertEqual(nonRetina.desktopScaleFactor, 100)
     }
+
+    func testEffectiveDesktopScaleFactorMatchesDisplayBackingScale() {
+        XCTAssertEqual(
+            CoordinateMapper.effectiveDesktopScaleFactor(backingScaleFactor: 2.0, retinaEnabled: true),
+            200
+        )
+        XCTAssertEqual(
+            CoordinateMapper.effectiveDesktopScaleFactor(backingScaleFactor: 1.0, retinaEnabled: true),
+            100
+        )
+        XCTAssertEqual(
+            CoordinateMapper.effectiveDesktopScaleFactor(backingScaleFactor: 2.0, retinaEnabled: false),
+            100
+        )
+        XCTAssertEqual(
+            CoordinateMapper.effectiveDesktopScaleFactor(backingScaleFactor: 1.5, retinaEnabled: true),
+            100
+        )
+    }
 }

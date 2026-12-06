@@ -8,6 +8,150 @@ public enum ActiveSessionMode: Equatable {
     case remoteApp
 }
 
+public enum DesktopActivationPolicy {
+    public static func shouldHideControlCenterForFullScreen(
+        controlCenterVisible: Bool,
+        controlCenterMiniaturized: Bool,
+        controlCenterHasSheet: Bool,
+        screenCount: Int,
+        sameScreen: Bool
+    ) -> Bool {
+        guard controlCenterVisible,
+              !controlCenterMiniaturized,
+              !controlCenterHasSheet else {
+            return false
+        }
+        return screenCount <= 1 || sameScreen
+    }
+
+    public static func shouldRestoreDesktopOnActivate(
+        hasValidDesktopCandidate: Bool,
+        suppressRestore: Bool,
+        isDirectClickOnControlCenter: Bool
+    ) -> Bool {
+        hasValidDesktopCandidate && !suppressRestore && !isDirectClickOnControlCenter
+    }
+
+    public static func sanitizedControlCenterCollectionBehavior(
+        _ current: NSWindow.CollectionBehavior
+    ) -> NSWindow.CollectionBehavior {
+        var next = current
+        next.remove([.fullScreenPrimary, .fullScreenAuxiliary, .fullScreenAllowsTiling])
+        next.insert(.fullScreenNone)
+        return next
+    }
+}
+
+public enum DesktopDisplayPolicy {
+    public struct ClampedMonitorLayout: Equatable {
+        public let requestedWidth: Int
+        public let requestedHeight: Int
+        public let sentWidth: Int
+        public let sentHeight: Int
+        public let scaleFactor: Int
+
+        public init(
+            requestedWidth: Int,
+            requestedHeight: Int,
+            sentWidth: Int,
+            sentHeight: Int,
+            scaleFactor: Int
+        ) {
+            self.requestedWidth = requestedWidth
+            self.requestedHeight = requestedHeight
+            self.sentWidth = sentWidth
+            self.sentHeight = sentHeight
+            self.scaleFactor = scaleFactor
+        }
+    }
+
+    public static func shouldSendMonitorLayout(
+        force: Bool,
+        requestedWidth: Int,
+        requestedHeight: Int,
+        requestedScaleFactor: Int,
+        currentRemoteSize: CGSize,
+        appliedScaleFactor: Int,
+        lastClampedLayout: ClampedMonitorLayout?
+    ) -> Bool {
+        if force {
+            return true
+        }
+        if Int(currentRemoteSize.width) == requestedWidth,
+           Int(currentRemoteSize.height) == requestedHeight,
+           appliedScaleFactor == requestedScaleFactor {
+            return false
+        }
+        if let clamped = lastClampedLayout,
+           clamped.requestedWidth == requestedWidth,
+           clamped.requestedHeight == requestedHeight,
+           clamped.scaleFactor == requestedScaleFactor,
+           Int(currentRemoteSize.width) == clamped.sentWidth,
+           Int(currentRemoteSize.height) == clamped.sentHeight,
+           appliedScaleFactor == clamped.scaleFactor {
+            return false
+        }
+        return true
+    }
+
+    public static func validatedWindowFrame(
+        saved: WindowFrameRect?,
+        screenVisibleFrames: [CGRect],
+        minSize: CGSize = CGSize(width: 640, height: 420)
+    ) -> CGRect? {
+        guard let saved,
+              saved.width >= minSize.width,
+              saved.height >= minSize.height,
+              !screenVisibleFrames.isEmpty else {
+            return nil
+        }
+        let candidate = CGRect(x: saved.x, y: saved.y, width: saved.width, height: saved.height)
+        var bestFrame: CGRect?
+        var bestArea: CGFloat = 0
+        for visible in screenVisibleFrames {
+            let overlap = visible.intersection(candidate)
+            guard !overlap.isNull, overlap.width >= 120, overlap.height >= 80 else { continue }
+            let area = overlap.width * overlap.height
+            if area > bestArea {
+                bestArea = area
+                bestFrame = visible
+            }
+        }
+        guard let targetVisible = bestFrame else { return nil }
+
+        let minW = min(minSize.width, targetVisible.width)
+        let minH = min(minSize.height, targetVisible.height)
+        let clampedW = max(minW, min(candidate.width, targetVisible.width))
+        let clampedH = max(minH, min(candidate.height, targetVisible.height))
+
+        let clampedX = min(max(candidate.origin.x, targetVisible.minX), targetVisible.maxX - clampedW)
+        let clampedY = min(max(candidate.origin.y, targetVisible.minY), targetVisible.maxY - clampedH)
+
+        return CGRect(
+            x: clampedX.rounded(),
+            y: clampedY.rounded(),
+            width: clampedW.rounded(),
+            height: clampedH.rounded()
+        )
+    }
+}
+
+extension NSScreen {
+    var winInMacDisplayID: CGDirectDisplayID? {
+        (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber).map {
+            CGDirectDisplayID($0.uint32Value)
+        }
+    }
+
+    static func isSameDisplay(_ lhs: NSScreen?, _ rhs: NSScreen?) -> Bool {
+        guard let lhs, let rhs else { return false }
+        if let lId = lhs.winInMacDisplayID, let rId = rhs.winInMacDisplayID {
+            return lId == rId
+        }
+        return lhs == rhs
+    }
+}
+
 @MainActor
 public final class SessionWindowManager: ObservableObject {
     public static let shared = SessionWindowManager()
@@ -19,6 +163,464 @@ public final class SessionWindowManager: ObservableObject {
     @Published public private(set) var focusedProfileID: UUID?
     private var stateCancellables: [UUID: AnyCancellable] = [:]
     private var changeCancellables: [UUID: AnyCancellable] = [:]
+
+    private weak var controlCenterWindow: NSWindow?
+    private weak var lastKeyDesktopController: RemoteSessionWindowController?
+    private weak var desktopToRestoreOnActivate: RemoteSessionWindowController?
+    private var isAppCurrentlyActive: Bool = true
+    private var didHideControlCenterForFullScreen: Bool = false
+    private var suppressNextActivationRestore: Bool = false
+    private var isRestoringDesktopOnActivate: Bool = false
+    private var openControlCenterWindowAction: (() -> Void)?
+    nonisolated(unsafe) private var windowBecomeKeyObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var screenParametersObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var pendingSpaceChangeObserver: NSObjectProtocol?
+    private var pendingControlCenterRestoreWorkItem: DispatchWorkItem?
+
+    public init() {
+        windowBecomeKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let keyWindow = notification.object as? NSWindow
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard self.isAppCurrentlyActive, !self.isRestoringDesktopOnActivate else { return }
+                if let keyWindow {
+                    let isDesktopOrOwnedSheet = (keyWindow.windowController is RemoteSessionWindowController)
+                        || (keyWindow.sheetParent?.windowController is RemoteSessionWindowController)
+                    if !isDesktopOrOwnedSheet {
+                        self.lastKeyDesktopController = nil
+                    }
+                }
+            }
+        }
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleScreenParametersChanged()
+            }
+        }
+    }
+
+    deinit {
+        pendingControlCenterRestoreWorkItem?.cancel()
+        if let windowBecomeKeyObserver {
+            NotificationCenter.default.removeObserver(windowBecomeKeyObserver)
+        }
+        if let screenParametersObserver {
+            NotificationCenter.default.removeObserver(screenParametersObserver)
+        }
+        if let pendingSpaceChangeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(pendingSpaceChangeObserver)
+        }
+    }
+
+    private func configureControlCenterWindow(_ window: NSWindow) {
+        window.titleVisibility = .hidden
+        if !window.styleMask.contains(.fullScreen) {
+            window.collectionBehavior = DesktopActivationPolicy.sanitizedControlCenterCollectionBehavior(
+                window.collectionBehavior
+            )
+        }
+    }
+
+    private func cancelPendingControlCenterRestore() {
+        pendingControlCenterRestoreWorkItem?.cancel()
+        pendingControlCenterRestoreWorkItem = nil
+        if let observer = pendingSpaceChangeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+            pendingSpaceChangeObserver = nil
+        }
+    }
+
+    private func handleScreenParametersChanged() {
+        for controller in activeControllers.values where !controller.isClosed {
+            controller.handleScreenParametersChanged()
+        }
+        guard didHideControlCenterForFullScreen else { return }
+        guard let ccWin = resolveControlCenterWindow() else {
+            didHideControlCenterForFullScreen = false
+            return
+        }
+        let ccScreen = ccWin.screen ?? NSScreen.screens.first(where: { $0.frame.intersects(ccWin.frame) })
+        guard !hasFullScreenDesktop(on: ccScreen) else { return }
+        didHideControlCenterForFullScreen = false
+        configureControlCenterWindow(ccWin)
+        guard !ccWin.isVisible else { return }
+        ccWin.orderBack(nil)
+    }
+
+    public func registerOpenControlCenterAction(_ action: @escaping () -> Void) {
+        openControlCenterWindowAction = action
+    }
+
+    public func registerControlCenterWindow(_ window: NSWindow?) {
+        guard let window else { return }
+        configureControlCenterWindow(window)
+        controlCenterWindow = window
+    }
+
+    private func resolveControlCenterWindow() -> NSWindow? {
+        if let controlCenterWindow {
+            return controlCenterWindow
+        }
+        return NSApp.windows.first { win in
+            win.title == "WinInMac" &&
+            !(win.windowController is RemoteSessionWindowController) &&
+            !win.className.contains("RailNativeWindow")
+        }
+    }
+
+    public func suppressNextDesktopActivationRestore() {
+        desktopToRestoreOnActivate = nil
+        if !isAppCurrentlyActive {
+            suppressNextActivationRestore = true
+        }
+    }
+
+    public func openControlCenter() {
+        cancelPendingControlCenterRestore()
+        suppressNextActivationRestore = !isAppCurrentlyActive
+        didHideControlCenterForFullScreen = false
+        lastKeyDesktopController = nil
+        desktopToRestoreOnActivate = nil
+        NSApp.activate(ignoringOtherApps: true)
+        if let win = resolveControlCenterWindow() {
+            configureControlCenterWindow(win)
+            if win.styleMask.contains(.fullScreen) {
+                win.toggleFullScreen(nil)
+            }
+            if win.isMiniaturized {
+                win.deminiaturize(nil)
+            }
+            win.makeKeyAndOrderFront(nil)
+            if !win.isVisible {
+                openControlCenterWindowAction?()
+            }
+        } else {
+            openControlCenterWindowAction?()
+        }
+    }
+
+    public var focusedDesktopController: RemoteSessionWindowController? {
+        if let focusedProfileID, let wc = activeControllers[focusedProfileID], !wc.isClosed {
+            return wc
+        }
+        if let keyWC = NSApp.keyWindow?.windowController as? RemoteSessionWindowController, !keyWC.isClosed {
+            return keyWC
+        }
+        if let last = lastKeyDesktopController, !last.isClosed {
+            return last
+        }
+        return nil
+    }
+
+    public var isFocusedDesktopFullScreen: Bool {
+        focusedDesktopController?.isInFullScreen == true
+    }
+
+    public var hasAnyFullScreenDesktop: Bool {
+        activeControllers.values.contains { !$0.isClosed && $0.isInFullScreen }
+    }
+
+    private func hasFullScreenDesktop(on screen: NSScreen?) -> Bool {
+        if NSScreen.screens.count <= 1 {
+            return hasAnyFullScreenDesktop
+        }
+        guard let screen else { return hasAnyFullScreenDesktop }
+        return activeControllers.values.contains {
+            !$0.isClosed && $0.isInFullScreen && NSScreen.isSameDisplay($0.window?.screen, screen)
+        }
+    }
+
+    public func toggleFocusedDesktopFullScreen() {
+        focusedDesktopController?.toggleFullScreen()
+    }
+
+    public func disconnectFocusedSession() {
+        if let focusedProfileID {
+            if let rail = activeRailCoordinators[focusedProfileID] {
+                rail.closeAll()
+                return
+            }
+            if let desktop = activeControllers[focusedProfileID] {
+                desktop.sessionController.disconnectUserInitiated()
+                return
+            }
+        }
+        if let rail = focusedRailCoordinator {
+            rail.closeAll()
+        } else if let desktop = focusedDesktopController {
+            desktop.sessionController.disconnectUserInitiated()
+        }
+    }
+
+    public func noteDesktopWindowDidBecomeKey(_ controller: RemoteSessionWindowController) {
+        lastKeyDesktopController = controller
+        suppressNextActivationRestore = false
+        setFocused(profileID: controller.sessionController.profile.id)
+        objectWillChange.send()
+    }
+
+    public func noteDesktopDidEnterFullScreen(_ controller: RemoteSessionWindowController) {
+        cancelPendingControlCenterRestore()
+        lastKeyDesktopController = controller
+        suppressNextActivationRestore = false
+        objectWillChange.send()
+        guard let ccWin = resolveControlCenterWindow() else { return }
+        configureControlCenterWindow(ccWin)
+        let ccScreen = ccWin.screen ?? NSScreen.screens.first(where: { $0.frame.intersects(ccWin.frame) })
+        let sameScreen = NSScreen.isSameDisplay(ccScreen, controller.window?.screen)
+        if DesktopActivationPolicy.shouldHideControlCenterForFullScreen(
+            controlCenterVisible: ccWin.isVisible,
+            controlCenterMiniaturized: ccWin.isMiniaturized,
+            controlCenterHasSheet: !ccWin.sheets.isEmpty,
+            screenCount: NSScreen.screens.count,
+            sameScreen: sameScreen
+        ) {
+            ccWin.orderOut(nil)
+            didHideControlCenterForFullScreen = true
+        }
+    }
+
+    public func noteDesktopDidExitFullScreen(_ controller: RemoteSessionWindowController) {
+        cancelPendingControlCenterRestore()
+        objectWillChange.send()
+        guard didHideControlCenterForFullScreen else { return }
+        guard let ccWin = resolveControlCenterWindow() else {
+            didHideControlCenterForFullScreen = false
+            return
+        }
+        let ccScreen = ccWin.screen ?? NSScreen.screens.first(where: { $0.frame.intersects(ccWin.frame) })
+        guard !hasFullScreenDesktop(on: ccScreen) else { return }
+        didHideControlCenterForFullScreen = false
+        configureControlCenterWindow(ccWin)
+        guard !ccWin.isVisible else { return }
+        if let desktopWin = controller.window {
+            ccWin.order(.below, relativeTo: desktopWin.windowNumber)
+        } else {
+            ccWin.orderBack(nil)
+        }
+    }
+
+    public func noteDesktopDidClose(
+        _ controller: RemoteSessionWindowController,
+        bringControlCenterToFrontIfIdle: Bool,
+        wasFullScreen: Bool? = nil
+    ) {
+        let closedFromFullScreen = wasFullScreen ?? controller.isInFullScreen
+        if lastKeyDesktopController === controller {
+            lastKeyDesktopController = nil
+        }
+        if desktopToRestoreOnActivate === controller {
+            desktopToRestoreOnActivate = nil
+        }
+        let shouldRestoreControlCenter = didHideControlCenterForFullScreen || (
+            bringControlCenterToFrontIfIdle &&
+            activeControllers.isEmpty &&
+            activeRailCoordinators.isEmpty &&
+            resolveControlCenterWindow()?.isVisible != true
+        )
+        guard shouldRestoreControlCenter else { return }
+        if closedFromFullScreen {
+            scheduleControlCenterRestoreAfterFullScreenClose(bringToFrontIfIdle: bringControlCenterToFrontIfIdle)
+        } else {
+            restoreControlCenterAfterCloseIfNeeded(bringToFrontIfIdle: bringControlCenterToFrontIfIdle)
+        }
+    }
+
+    private func scheduleControlCenterRestoreAfterFullScreenClose(bringToFrontIfIdle: Bool) {
+        cancelPendingControlCenterRestore()
+        let fireRestore: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            self.cancelPendingControlCenterRestore()
+            self.restoreControlCenterAfterCloseIfNeeded(bringToFrontIfIdle: bringToFrontIfIdle)
+        }
+        pendingSpaceChangeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    fireRestore()
+                }
+            }
+        }
+        let fallback = DispatchWorkItem {
+            Task { @MainActor in
+                fireRestore()
+            }
+        }
+        pendingControlCenterRestoreWorkItem = fallback
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55, execute: fallback)
+    }
+
+    private func restoreControlCenterAfterCloseIfNeeded(bringToFrontIfIdle: Bool) {
+        let shouldBringToFront = bringToFrontIfIdle && activeControllers.isEmpty && activeRailCoordinators.isEmpty
+        guard didHideControlCenterForFullScreen || shouldBringToFront else { return }
+
+        guard let ccWin = resolveControlCenterWindow() else {
+            didHideControlCenterForFullScreen = false
+            if shouldBringToFront {
+                NSApp.activate(ignoringOtherApps: true)
+                openControlCenterWindowAction?()
+            }
+            return
+        }
+        let ccScreen = ccWin.screen ?? NSScreen.screens.first(where: { $0.frame.intersects(ccWin.frame) })
+        guard !hasFullScreenDesktop(on: ccScreen) else { return }
+        didHideControlCenterForFullScreen = false
+        configureControlCenterWindow(ccWin)
+        if ccWin.styleMask.contains(.fullScreen) {
+            ccWin.toggleFullScreen(nil)
+        }
+        if ccWin.isMiniaturized && shouldBringToFront {
+            ccWin.deminiaturize(nil)
+        }
+        if shouldBringToFront {
+            NSApp.activate(ignoringOtherApps: true)
+            ccWin.makeKeyAndOrderFront(nil)
+            if !ccWin.isVisible {
+                openControlCenterWindowAction?()
+            }
+        } else if !ccWin.isVisible {
+            ccWin.orderBack(nil)
+        }
+    }
+
+    public func handleApplicationWillResignActive() {
+        isAppCurrentlyActive = false
+        let keyController = (NSApp.keyWindow?.windowController as? RemoteSessionWindowController)
+            ?? (NSApp.keyWindow?.sheetParent?.windowController as? RemoteSessionWindowController)
+        let candidate = keyController ?? lastKeyDesktopController
+        if let wc = candidate,
+           !wc.isClosed,
+           let win = wc.window,
+           win.isVisible,
+           !win.isMiniaturized {
+            desktopToRestoreOnActivate = wc
+        } else {
+            desktopToRestoreOnActivate = nil
+        }
+    }
+
+    public func handleApplicationDidBecomeActive() {
+        let candidate = desktopToRestoreOnActivate
+        desktopToRestoreOnActivate = nil
+        let suppress = suppressNextActivationRestore
+        suppressNextActivationRestore = false
+        isAppCurrentlyActive = true
+
+        let clickedOtherWindow = candidate?.window.flatMap { directClickedOtherWinInMacWindow(excluding: $0) }
+        let hasValidDesktop: Bool = {
+            guard let wc = candidate,
+                  !wc.isClosed,
+                  let win = wc.window,
+                  win.isVisible,
+                  !win.isMiniaturized else {
+                return false
+            }
+            return true
+        }()
+
+        guard DesktopActivationPolicy.shouldRestoreDesktopOnActivate(
+            hasValidDesktopCandidate: hasValidDesktop,
+            suppressRestore: suppress,
+            isDirectClickOnControlCenter: clickedOtherWindow != nil
+        ),
+        let target = candidate,
+        let targetWin = target.window else {
+            if let clickedOtherWindow {
+                if let clickedDesktop = (clickedOtherWindow.windowController as? RemoteSessionWindowController)
+                    ?? (clickedOtherWindow.sheetParent?.windowController as? RemoteSessionWindowController) {
+                    lastKeyDesktopController = clickedDesktop
+                } else {
+                    lastKeyDesktopController = nil
+                }
+            }
+            return
+        }
+
+        lastKeyDesktopController = target
+        if NSApp.keyWindow !== targetWin || !targetWin.isOnActiveSpace {
+            isRestoringDesktopOnActivate = true
+            targetWin.makeKeyAndOrderFront(nil)
+            target.focusDesktopSurface()
+            DispatchQueue.main.async { [weak self, weak target, weak targetWin] in
+                defer {
+                    self?.isRestoringDesktopOnActivate = false
+                }
+                guard let self,
+                      let target,
+                      let targetWin,
+                      !target.isClosed,
+                      targetWin.isVisible,
+                      !targetWin.isMiniaturized else {
+                    return
+                }
+                if NSApp.keyWindow !== targetWin || !targetWin.isOnActiveSpace {
+                    targetWin.makeKeyAndOrderFront(nil)
+                }
+                target.focusDesktopSurface()
+            }
+        }
+    }
+
+    public func handleApplicationReopen(hasVisibleWindows: Bool) -> Bool {
+        if let last = lastKeyDesktopController,
+           !last.isClosed,
+           let win = last.window,
+           win.isVisible,
+           !win.isMiniaturized {
+            let ccVisible = resolveControlCenterWindow()?.isVisible == true
+            if last.isInFullScreen || !ccVisible {
+                last.focusWindow()
+                return false
+            }
+        }
+        if let fullScreenDesktop = activeControllers.values.first(where: {
+            !$0.isClosed && $0.isInFullScreen && $0.window?.isVisible == true && $0.window?.isMiniaturized == false
+        }) {
+            fullScreenDesktop.focusWindow()
+            return false
+        }
+        if !hasVisibleWindows {
+            let hadWindow = resolveControlCenterWindow() != nil
+            openControlCenter()
+            return !hadWindow && openControlCenterWindowAction == nil
+        }
+        return true
+    }
+
+    private func directClickedOtherWinInMacWindow(excluding targetWin: NSWindow) -> NSWindow? {
+        let event = NSApp.currentEvent
+        let mouseDownTypes: [NSEvent.EventType] = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        if let event, mouseDownTypes.contains(event.type), let evtWin = event.window {
+            if evtWin !== targetWin && evtWin.sheetParent !== targetWin {
+                return evtWin
+            }
+            return nil
+        }
+
+        let hasPointerActivity = NSEvent.pressedMouseButtons != 0
+            || (event.map { mouseDownTypes.contains($0.type) } ?? false)
+        guard hasPointerActivity else { return nil }
+
+        let topNumber = NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0)
+        guard topNumber > 0,
+              let topWin = NSApp.window(withWindowNumber: topNumber),
+              topWin !== targetWin,
+              topWin.sheetParent !== targetWin else {
+            return nil
+        }
+        return topWin
+    }
 
     public var focusedController: RDPSessionController? {
         focusedSessionController
@@ -85,6 +687,13 @@ public final class SessionWindowManager: ObservableObject {
         }
         existing.focusWindow()
         return true
+    }
+
+    public func disconnectAllSessionsForUpdate() {
+        _ = disconnectAllRemoteApps()
+        for controller in Array(activeControllers.values) {
+            controller.forceCloseAndDisconnect(captureThumbnail: false)
+        }
     }
 
     @discardableResult
@@ -192,6 +801,7 @@ public final class SessionWindowManager: ObservableObject {
         password: String,
         onProfileUpdated: @escaping (ConnectionProfile) -> Void
     ) {
+        cancelPendingControlCenterRestore()
         if let existing = activeControllers[profile.id] {
             _ = disconnectAllRemoteApps()
             existing.focusWindow()
@@ -428,27 +1038,28 @@ public final class SessionWindowManager: ObservableObject {
 }
 
 @MainActor
-public final class RemoteSessionWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
+public final class RemoteSessionWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSMenuDelegate {
     private enum ToolbarID {
         static let coherence = NSToolbarItem.Identifier("wininmac.toolbar.coherence")
-        static let shortcuts = NSToolbarItem.Identifier("wininmac.toolbar.shortcuts")
-        static let clipboard = NSToolbarItem.Identifier("wininmac.toolbar.clipboard")
-        static let keysMenu = NSToolbarItem.Identifier("wininmac.toolbar.keysMenu")
-        static let fitResolution = NSToolbarItem.Identifier("wininmac.toolbar.fitResolution")
+        static let moreMenu = NSToolbarItem.Identifier("wininmac.toolbar.moreMenu")
+        static let exitFullScreen = NSToolbarItem.Identifier("wininmac.toolbar.exitFullScreen")
     }
 
     public let sessionController: RDPSessionController
     private let desktopView: MetalDesktopView
+    private let windowUIState = SessionWindowUIState()
     private let onProfileUpdated: (ConnectionProfile) -> Void
     private let onWindowClosed: (UUID) -> Void
     private var cancellables = Set<AnyCancellable>()
     private var hasNotifiedClosed = false
     private var frameSaveWorkItem: DispatchWorkItem?
     private weak var launcherSheetWindow: NSWindow?
-    private weak var shortcutsToolbarButton: NSButton?
-    private weak var clipboardToolbarButton: NSButton?
+    private weak var shortcutToggleMenuItem: NSMenuItem?
+    private weak var clipboardToggleMenuItem: NSMenuItem?
+    private weak var fullScreenToggleMenuItem: NSMenuItem?
 
     public var isClosed: Bool { hasNotifiedClosed }
+    public var isInFullScreen: Bool { window?.styleMask.contains(.fullScreen) == true }
 
     public init(
         sessionController: RDPSessionController,
@@ -459,8 +1070,8 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
         self.onProfileUpdated = onProfileUpdated
         self.onWindowClosed = onWindowClosed
 
-        let initialRect = Self.validatedInitialFrame(from: sessionController.profile.savedWindowFrame)
-            ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let restoredFrame = Self.validatedInitialFrame(from: sessionController.profile.savedWindowFrame)
+        let initialRect = restoredFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         self.desktopView = MetalDesktopView(frame: NSRect(origin: .zero, size: initialRect.size))
 
         let window = NSWindow(
@@ -475,7 +1086,7 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
         window.collectionBehavior = [.fullScreenPrimary]
         window.toolbarStyle = .unifiedCompact
         window.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.07, blue: 0.09, alpha: 1.0)
-        if let restoredFrame = Self.validatedInitialFrame(from: sessionController.profile.savedWindowFrame) {
+        if let restoredFrame {
             window.setFrame(restoredFrame, display: false)
         } else {
             window.center()
@@ -484,7 +1095,7 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
         super.init(window: window)
         window.delegate = self
 
-        let toolbar = NSToolbar(identifier: NSToolbar.Identifier("WinInMac.DesktopToolbar"))
+        let toolbar = NSToolbar(identifier: NSToolbar.Identifier("WinInMac.DesktopToolbar.\(UUID().uuidString)"))
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
         toolbar.allowsUserCustomization = false
@@ -494,10 +1105,13 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
         desktopView.shortcutMappingEnabled = sessionController.profile.shortcutMappingEnabled
         desktopView.inputDelegate = self
         sessionController.desktopView = desktopView
+        sessionController.liveDisplayMetricsProvider = { [weak self] in
+            guard let self else { return nil }
+            return (self.desktopView.bounds.size, self.window?.backingScaleFactor ?? 2.0)
+        }
 
         setupContentHierarchy(in: window)
         observeState()
-        refreshToolbarStates()
     }
 
     required init?(coder: NSCoder) {
@@ -516,10 +1130,27 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
         }
     }
 
+    public func toggleFullScreen() {
+        window?.toggleFullScreen(nil)
+    }
+
+    public func exitFullScreenIfNeeded() {
+        if isInFullScreen {
+            window?.toggleFullScreen(nil)
+        }
+    }
+
+    public func focusDesktopSurface() {
+        window?.makeFirstResponder(desktopView)
+    }
+
     public func forceCloseAndDisconnect(
         captureThumbnail: Bool = true,
         onTeardownComplete: (@MainActor @Sendable () -> Void)? = nil
     ) {
+        let wasFullScreen = isInFullScreen || windowUIState.isFullScreen
+        windowUIState.isFullScreen = false
+        windowUIState.dismissFullScreenExitHint()
         if captureThumbnail {
             persistWindowFrameNow()
         } else {
@@ -540,6 +1171,11 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
         }
         hasNotifiedClosed = true
         onWindowClosed(sessionController.profile.id)
+        SessionWindowManager.shared.noteDesktopDidClose(
+            self,
+            bringControlCenterToFrontIfIdle: false,
+            wasFullScreen: wasFullScreen
+        )
         sessionController.disconnectUserInitiated(
             captureThumbnail: captureThumbnail,
             onTeardownComplete: onTeardownComplete
@@ -553,6 +1189,8 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
         window?.makeFirstResponder(desktopView)
     }
 
+    private var interactiveOverlayRects: [CGRect] = []
+
     private func setupContentHierarchy(in window: NSWindow) {
         let container = NSView(frame: window.contentRect(forFrameRect: window.frame))
         container.autoresizingMask = [.width, .height]
@@ -561,14 +1199,31 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
         desktopView.autoresizingMask = [.width, .height]
         container.addSubview(desktopView)
 
+        weak var overlayHostingViewRef: PassThroughHostingView<SessionOverlayView>?
         let overlayView = PassThroughHostingView(
             rootView: SessionOverlayView(
                 controller: sessionController,
+                uiState: windowUIState,
+                onInteractiveRectsChanged: { [weak self] rects in
+                    self?.interactiveOverlayRects = rects
+                },
+                onExitFullScreen: { [weak self] in
+                    self?.exitFullScreenIfNeeded()
+                },
                 onCloseWindow: { [weak self] in
                     self?.window?.performClose(nil)
                 }
             )
         )
+        overlayHostingViewRef = overlayView
+        overlayView.isModalBlocking = { [weak self] in
+            guard let self else { return false }
+            return !self.sessionController.sessionState.isConnected
+        }
+        overlayView.interactiveRects = { [weak self] in
+            _ = overlayHostingViewRef
+            return self?.interactiveOverlayRects ?? []
+        }
         overlayView.frame = container.bounds
         overlayView.autoresizingMask = [.width, .height]
         container.addSubview(overlayView)
@@ -611,7 +1266,6 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
             case .failed:
                 window.subtitle = "连接失败"
             }
-            self.refreshToolbarStates()
         }
         .store(in: &cancellables)
     }
@@ -622,15 +1276,12 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
         [
             .flexibleSpace,
             ToolbarID.coherence,
-            ToolbarID.shortcuts,
-            ToolbarID.clipboard,
-            ToolbarID.keysMenu,
-            ToolbarID.fitResolution
+            ToolbarID.moreMenu
         ]
     }
 
     public func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarDefaultItemIdentifiers(toolbar)
+        toolbarDefaultItemIdentifiers(toolbar) + [ToolbarID.exitFullScreen]
     }
 
     public func toolbar(
@@ -651,51 +1302,31 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
             item.toolTip = "切换到独立应用窗口模式 (RemoteApp)"
             return item
 
-        case ToolbarID.shortcuts:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            let button = makeToolbarButton(
-                symbol: "command",
-                accessibility: "Mac 快捷键映射",
-                action: #selector(handleToggleShortcutsToolbar)
-            )
-            shortcutsToolbarButton = button
-            item.view = button
-            item.label = "Mac 快捷键"
-            refreshToolbarStates()
-            return item
-
-        case ToolbarID.clipboard:
-            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            let button = makeToolbarButton(
-                symbol: "doc.on.clipboard",
-                accessibility: "双向剪贴板",
-                action: #selector(handleToggleClipboardToolbar)
-            )
-            clipboardToolbarButton = button
-            item.view = button
-            item.label = "剪贴板"
-            refreshToolbarStates()
-            return item
-
-        case ToolbarID.keysMenu:
+        case ToolbarID.moreMenu:
             let item = NSMenuToolbarItem(itemIdentifier: itemIdentifier)
-            item.image = NSImage(systemSymbolName: "keyboard", accessibilityDescription: "发送 Windows 按键")
-            item.label = "特殊按键"
-            item.toolTip = "发送 Windows 组合键"
+            item.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: "更多操作")
+            item.label = "更多"
+            item.toolTip = "快捷键、剪贴板与显示选项"
             item.showsIndicator = false
-            item.menu = buildKeysMenu()
+            item.menu = buildMoreMenu()
             return item
 
-        case ToolbarID.fitResolution:
+        case ToolbarID.exitFullScreen:
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            let button = makeToolbarButton(
-                symbol: "arrow.up.left.and.arrow.down.right",
-                accessibility: "适应窗口分辨率",
-                action: #selector(handleFitResolutionToolbar)
-            )
+            let button = NSButton()
+            button.bezelStyle = .texturedRounded
+            button.image = NSImage(systemSymbolName: "arrow.down.right.and.arrow.up.left", accessibilityDescription: "退出全屏")
+            button.title = "退出全屏"
+            button.imagePosition = .imageLeading
+            button.font = .systemFont(ofSize: 12, weight: .medium)
+            button.target = self
+            button.action = #selector(handleExitFullScreenToolbar)
+            button.sizeToFit()
+            button.frame.size.width += 14
+            button.frame.size.height = 24
             item.view = button
-            item.label = "适应分辨率"
-            item.toolTip = "立即同步桌面分辨率到当前窗口大小"
+            item.label = "退出全屏"
+            item.toolTip = "退出全屏 (⌃⌘F)"
             return item
 
         default:
@@ -712,6 +1343,57 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
         button.action = action
         button.frame = NSRect(x: 0, y: 0, width: 32, height: 24)
         return button
+    }
+
+    private func buildMoreMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.delegate = self
+
+        let shortcutItem = NSMenuItem(
+            title: "Mac 快捷键映射 (⌘ → Ctrl)",
+            action: #selector(handleToggleShortcutsToolbar),
+            keyEquivalent: ""
+        )
+        shortcutItem.target = self
+        shortcutToggleMenuItem = shortcutItem
+        menu.addItem(shortcutItem)
+
+        let clipboardItem = NSMenuItem(
+            title: "双向剪贴板",
+            action: #selector(handleToggleClipboardToolbar),
+            keyEquivalent: ""
+        )
+        clipboardItem.target = self
+        clipboardToggleMenuItem = clipboardItem
+        menu.addItem(clipboardItem)
+
+        menu.addItem(.separator())
+
+        let keysRoot = NSMenuItem(title: "发送 Windows 按键", action: nil, keyEquivalent: "")
+        keysRoot.submenu = buildKeysMenu()
+        menu.addItem(keysRoot)
+
+        let fitItem = NSMenuItem(
+            title: "适应窗口分辨率",
+            action: #selector(handleFitResolutionToolbar),
+            keyEquivalent: ""
+        )
+        fitItem.target = self
+        menu.addItem(fitItem)
+
+        menu.addItem(.separator())
+
+        let fullScreenItem = NSMenuItem(
+            title: isInFullScreen ? "退出全屏" : "进入全屏",
+            action: #selector(handleToggleFullScreenToolbar),
+            keyEquivalent: ""
+        )
+        fullScreenItem.target = self
+        fullScreenToggleMenuItem = fullScreenItem
+        menu.addItem(fullScreenItem)
+
+        refreshMoreMenuStates()
+        return menu
     }
 
     private func buildKeysMenu() -> NSMenu {
@@ -735,20 +1417,15 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
         return menu
     }
 
-    private func refreshToolbarStates() {
+    private func refreshMoreMenuStates() {
         let profile = sessionController.profile
-        if let btn = shortcutsToolbarButton {
-            btn.contentTintColor = profile.shortcutMappingEnabled ? .controlAccentColor : .secondaryLabelColor
-            btn.toolTip = profile.shortcutMappingEnabled
-                ? "Mac 快捷键映射已开启（点击关闭）"
-                : "Mac 快捷键映射已关闭（点击开启）"
-        }
-        if let btn = clipboardToolbarButton {
-            btn.contentTintColor = profile.clipboardEnabled ? .controlAccentColor : .secondaryLabelColor
-            btn.toolTip = profile.clipboardEnabled
-                ? "双向剪贴板已开启（点击关闭）"
-                : "双向剪贴板已关闭（点击开启）"
-        }
+        shortcutToggleMenuItem?.state = profile.shortcutMappingEnabled ? .on : .off
+        clipboardToggleMenuItem?.state = profile.clipboardEnabled ? .on : .off
+        fullScreenToggleMenuItem?.title = isInFullScreen ? "退出全屏" : "进入全屏"
+    }
+
+    public func menuNeedsUpdate(_ menu: NSMenu) {
+        refreshMoreMenuStates()
     }
 
     @objc private func handleCoherenceToolbar() {
@@ -765,6 +1442,10 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
 
     @objc private func handleFitResolutionToolbar() {
         sessionController.fitToWindowNow()
+    }
+
+    @objc private func handleToggleFullScreenToolbar() {
+        toggleFullScreen()
     }
 
     @objc private func handleSendCtrlAltDel() {
@@ -789,6 +1470,34 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
 
     @objc private func handleReleaseStuckKeys() {
         sessionController.releaseAllStuckKeys()
+    }
+
+    @objc private func handleExitFullScreenToolbar() {
+        exitFullScreenIfNeeded()
+    }
+
+    private func applyToolbarMode(isFullScreen: Bool) {
+        guard let toolbar = window?.toolbar else { return }
+        let desiredIdentifiers: [NSToolbarItem.Identifier] = isFullScreen
+            ? [.flexibleSpace, ToolbarID.exitFullScreen]
+            : [.flexibleSpace, ToolbarID.coherence, ToolbarID.moreMenu]
+
+        for idx in stride(from: toolbar.items.count - 1, through: 0, by: -1) {
+            let identifier = toolbar.items[idx].itemIdentifier
+            if !desiredIdentifiers.contains(identifier) {
+                toolbar.removeItem(at: idx)
+            }
+        }
+        for (targetIndex, identifier) in desiredIdentifiers.enumerated() {
+            if let existingIndex = toolbar.items.firstIndex(where: { $0.itemIdentifier == identifier }) {
+                if existingIndex != targetIndex {
+                    toolbar.removeItem(at: existingIndex)
+                    toolbar.insertItem(withItemIdentifier: identifier, at: min(targetIndex, toolbar.items.count))
+                }
+            } else {
+                toolbar.insertItem(withItemIdentifier: identifier, at: min(targetIndex, toolbar.items.count))
+            }
+        }
     }
 
     public func presentRemoteAppLauncherSheet() {
@@ -838,13 +1547,37 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
     }
 
     private static func validatedInitialFrame(from saved: WindowFrameRect?) -> NSRect? {
-        guard let saved, saved.width >= 640, saved.height >= 420 else { return nil }
-        let candidate = NSRect(x: saved.x, y: saved.y, width: saved.width, height: saved.height)
-        let isVisibleOnAnyScreen = NSScreen.screens.contains { screen in
-            let overlap = screen.visibleFrame.intersection(candidate)
-            return overlap.width >= 120 && overlap.height >= 80
+        DesktopDisplayPolicy.validatedWindowFrame(
+            saved: saved,
+            screenVisibleFrames: NSScreen.screens.map(\.visibleFrame)
+        )
+    }
+
+    func handleScreenParametersChanged() {
+        guard !hasNotifiedClosed, let win = window else { return }
+        if !win.styleMask.contains(.fullScreen) && !win.isMiniaturized {
+            let currentRect = WindowFrameRect(
+                x: Double(win.frame.origin.x),
+                y: Double(win.frame.origin.y),
+                width: Double(win.frame.size.width),
+                height: Double(win.frame.size.height)
+            )
+            if let clamped = DesktopDisplayPolicy.validatedWindowFrame(
+                saved: currentRect,
+                screenVisibleFrames: NSScreen.screens.map(\.visibleFrame)
+            ) {
+                if !win.frame.equalTo(clamped) {
+                    win.setFrame(clamped, display: true)
+                    scheduleWindowFramePersistence()
+                }
+            } else {
+                win.center()
+                scheduleWindowFramePersistence()
+            }
         }
-        return isVisibleOnAnyScreen ? candidate : nil
+        let scale = win.backingScaleFactor
+        desktopView.layer?.contentsScale = scale
+        sessionController.requestResize(logicalSize: desktopView.bounds.size, backingScale: scale)
     }
 
     private func scheduleWindowFramePersistence() {
@@ -894,40 +1627,87 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
         scheduleWindowFramePersistence()
     }
 
+    public func windowWillEnterFullScreen(_ notification: Notification) {
+        sessionController.releaseAllStuckKeys()
+        applyToolbarMode(isFullScreen: true)
+    }
+
     public func windowDidEnterFullScreen(_ notification: Notification) {
+        windowUIState.isFullScreen = true
+        windowUIState.presentFullScreenExitHint()
+        SessionWindowManager.shared.noteDesktopDidEnterFullScreen(self)
         let scale = window?.backingScaleFactor ?? 2.0
         sessionController.requestResize(logicalSize: desktopView.bounds.size, backingScale: scale)
+        window?.makeFirstResponder(desktopView)
+    }
+
+    public func windowWillExitFullScreen(_ notification: Notification) {
+        sessionController.releaseAllStuckKeys()
+        windowUIState.dismissFullScreenExitHint()
+        applyToolbarMode(isFullScreen: false)
     }
 
     public func windowDidExitFullScreen(_ notification: Notification) {
+        windowUIState.isFullScreen = false
+        SessionWindowManager.shared.noteDesktopDidExitFullScreen(self)
         let scale = window?.backingScaleFactor ?? 2.0
         sessionController.requestResize(logicalSize: desktopView.bounds.size, backingScale: scale)
+        window?.makeFirstResponder(desktopView)
+    }
+
+    public func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        windowUIState.isFullScreen = false
+        windowUIState.dismissFullScreenExitHint()
+        applyToolbarMode(isFullScreen: false)
+    }
+
+    public func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        let stillFullScreen = window.styleMask.contains(.fullScreen)
+        windowUIState.isFullScreen = stillFullScreen
+        applyToolbarMode(isFullScreen: stillFullScreen)
     }
 
     public func windowDidChangeBackingProperties(_ notification: Notification) {
         let scale = window?.backingScaleFactor ?? 2.0
+        desktopView.layer?.contentsScale = scale
+        sessionController.requestResize(logicalSize: desktopView.bounds.size, backingScale: scale)
+    }
+
+    public func windowDidChangeScreen(_ notification: Notification) {
+        let scale = window?.backingScaleFactor ?? 2.0
+        desktopView.layer?.contentsScale = scale
+        scheduleWindowFramePersistence()
         sessionController.requestResize(logicalSize: desktopView.bounds.size, backingScale: scale)
     }
 
     public func windowDidResignKey(_ notification: Notification) {
+        windowUIState.setFullScreenHintHovering(false)
         SessionWindowManager.shared.clearFocusIfMatching(profileID: sessionController.profile.id)
         sessionController.releaseAllStuckKeys()
         sessionController.captureThumbnailIfConnected(force: false)
     }
 
     public func windowDidBecomeKey(_ notification: Notification) {
-        SessionWindowManager.shared.setFocused(profileID: sessionController.profile.id)
+        SessionWindowManager.shared.noteDesktopWindowDidBecomeKey(self)
         sessionController.syncKeyboardLockState()
         sessionController.syncClipboardFromMacIfNeeded()
         window?.makeFirstResponder(desktopView)
     }
 
     public func windowWillClose(_ notification: Notification) {
+        let wasFullScreen = isInFullScreen || windowUIState.isFullScreen
+        windowUIState.isFullScreen = false
+        windowUIState.dismissFullScreenExitHint()
         persistWindowFrameNow()
         guard !hasNotifiedClosed else { return }
         hasNotifiedClosed = true
         sessionController.disconnectUserInitiated()
         onWindowClosed(sessionController.profile.id)
+        SessionWindowManager.shared.noteDesktopDidClose(
+            self,
+            bringControlCenterToFrontIfIdle: true,
+            wasFullScreen: wasFullScreen
+        )
     }
 }
 
@@ -961,8 +1741,24 @@ extension RemoteSessionWindowController: MetalDesktopViewDelegate {
 
 /// Allows mouse and scroll events to reach MetalDesktopView directly when no interactive SwiftUI overlay control is hit.
 private final class PassThroughHostingView<Content: View>: NSHostingView<Content> {
+    var isModalBlocking: () -> Bool = { false }
+    var interactiveRects: () -> [CGRect] = { [] }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         let hit = super.hitTest(point)
-        return (hit === self) ? nil : hit
+        if let hit, hit !== self {
+            return hit
+        }
+        let localPoint = convert(point, from: superview)
+        guard bounds.contains(localPoint) else { return nil }
+        if isModalBlocking() {
+            return self
+        }
+        let topDownY = isFlipped ? localPoint.y : (bounds.height - localPoint.y)
+        let swiftUIPoint = CGPoint(x: localPoint.x, y: topDownY)
+        if interactiveRects().contains(where: { $0.contains(swiftUIPoint) }) {
+            return self
+        }
+        return nil
     }
 }

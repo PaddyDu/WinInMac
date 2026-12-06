@@ -59,7 +59,9 @@ public enum RailCoordinateMapper {
         isFlipped: Bool = false
     ) -> (x: Int, y: Int)? {
         let clamped = clampedRemoteRect(for: remoteWindowRect, in: remoteDesktopSize)
-        guard viewSize.width > 0,
+        guard localPoint.x.isFinite,
+              localPoint.y.isFinite,
+              viewSize.width > 0,
               viewSize.height > 0,
               clamped.width > 0,
               clamped.height > 0,
@@ -68,9 +70,9 @@ public enum RailCoordinateMapper {
             return nil
         }
 
-        let normX = min(max(localPoint.x / viewSize.width, 0.0), 1.0)
+        let normX = localPoint.x / viewSize.width
         let topDownY = isFlipped ? localPoint.y : (viewSize.height - localPoint.y)
-        let normY = min(max(topDownY / viewSize.height, 0.0), 1.0)
+        let normY = topDownY / viewSize.height
 
         let rawRemoteX = clamped.minX + normX * clamped.width
         let rawRemoteY = clamped.minY + normY * clamped.height

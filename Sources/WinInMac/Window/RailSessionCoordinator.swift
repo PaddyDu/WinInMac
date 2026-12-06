@@ -28,10 +28,11 @@ private final class RailNativeWindowController: NSWindowController, NSWindowDele
     var isPopupOrToolWindow: Bool = false
     var ownerWindowId: UInt32 = 0
 
-    private let onBecameKey: (UInt32) -> Void
+    private let onBecameKey: (UInt32, Bool) -> Void
     private let onResignedKey: (UInt32) -> Void
     private let onCommandClose: (UInt32) -> Void
-    private var suppressFocusEvents = false
+    private let shouldOrderFrontWithoutActivating: () -> Bool
+    private var suppressActivateEcho = false
 
     init(
         model: RailWindowModel,
@@ -39,11 +40,13 @@ private final class RailNativeWindowController: NSWindowController, NSWindowDele
         shortcutTranslator: ShortcutTranslator,
         shortcutMappingEnabled: Bool,
         inputDelegate: MetalRailSurfaceViewDelegate,
-        onBecameKey: @escaping (UInt32) -> Void,
+        shouldOrderFrontWithoutActivating: @escaping () -> Bool,
+        onBecameKey: @escaping (UInt32, Bool) -> Void,
         onResignedKey: @escaping (UInt32) -> Void,
         onCommandClose: @escaping (UInt32) -> Void
     ) {
         self.windowId = model.windowId
+        self.shouldOrderFrontWithoutActivating = shouldOrderFrontWithoutActivating
         self.onBecameKey = onBecameKey
         self.onResignedKey = onResignedKey
         self.onCommandClose = onCommandClose
@@ -120,34 +123,35 @@ private final class RailNativeWindowController: NSWindowController, NSWindowDele
             }
             if model.isVisibleOnMac {
                 if !window.isVisible {
-                    suppressFocusEvents = true
-                    if model.isNonActivating {
+                    suppressActivateEcho = true
+                    if model.isNonActivating || shouldOrderFrontWithoutActivating() {
                         window.orderFront(nil)
                     } else {
                         window.makeKeyAndOrderFront(nil)
                         window.makeFirstResponder(surfaceView)
                     }
-                    suppressFocusEvents = false
+                    suppressActivateEcho = false
                 }
-                surfaceView.needsDisplay = true
+                surfaceView.markSharedFrameDirty()
             } else if model.isMinimized && window.isVisible {
-                window.miniaturize(nil)
+                window.orderOut(nil)
+                surfaceView.resetMouseInsideState()
             } else if window.isVisible {
                 window.orderOut(nil)
+                surfaceView.resetMouseInsideState()
             }
         } else if window.isVisible {
             window.orderOut(nil)
+            surfaceView.resetMouseInsideState()
         }
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
-        guard !suppressFocusEvents else { return }
         window?.makeFirstResponder(surfaceView)
-        onBecameKey(windowId)
+        onBecameKey(windowId, suppressActivateEcho)
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        guard !suppressFocusEvents else { return }
         onResignedKey(windowId)
     }
 }
@@ -390,6 +394,7 @@ public final class RailSessionCoordinator {
     private var passwordWindowDelegate: TransientModalWindowDelegate?
     private var execErrorWindow: NSWindow?
     private var execErrorWindowDelegate: TransientModalWindowDelegate?
+    private var referenceDisplayID: CGDirectDisplayID?
     private var referenceScreenFrame: CGRect
     private var referenceScale: CGFloat
     private var lastSyncedDesktopSize: CGSize = .zero
@@ -412,6 +417,16 @@ public final class RailSessionCoordinator {
     private var windowIcons: [UInt32: (image: CGImage, isBig: Bool)] = [:]
     private var appIcons: [String: (image: CGImage, isBig: Bool, revision: Int)] = [:]
     private var requestedAppIdWindows: Set<UInt32> = []
+    nonisolated(unsafe) private var screenParamsObserver: NSObjectProtocol?
+
+    private var modalWindows: [NSWindow] {
+        [launcherWindow, certificateWindow, passwordWindow, execErrorWindow].compactMap { $0 }.filter(\.isVisible)
+    }
+
+    private var isModalWindowKey: Bool {
+        guard let keyWindow = NSApp.keyWindow else { return false }
+        return modalWindows.contains { $0 === keyWindow }
+    }
 
     public init(
         profile: ConnectionProfile,
@@ -420,9 +435,10 @@ public final class RailSessionCoordinator {
         onProfileUpdated: @escaping (ConnectionProfile) -> Void,
         onClosed: @escaping (UUID) -> Void
     ) {
-        let screen = NSScreen.main ?? NSScreen.screens.first
-        self.referenceScreenFrame = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        self.referenceScale = screen?.backingScaleFactor ?? 2.0
+        let initialScreen = NSApp.keyWindow?.screen ?? NSScreen.screens.first ?? NSScreen.main
+        self.referenceDisplayID = initialScreen?.winInMacDisplayID
+        self.referenceScreenFrame = initialScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        self.referenceScale = initialScreen?.backingScaleFactor ?? 2.0
         self.onProfileUpdated = onProfileUpdated
         self.onClosed = onClosed
 
@@ -433,6 +449,15 @@ public final class RailSessionCoordinator {
             onProfileUpdated: onProfileUpdated
         )
         self.sessionController.railShortcutTranslator = sharedShortcutTranslator
+        self.sessionController.liveDisplayMetricsProvider = { [weak self] in
+            guard let self, !self.isClosed else { return nil }
+            if let screen = self.resolveTargetScreen(preferExisting: true) {
+                self.referenceDisplayID = screen.winInMacDisplayID
+                self.referenceScreenFrame = screen.visibleFrame
+                self.referenceScale = screen.backingScaleFactor
+            }
+            return (self.referenceScreenFrame.size, self.referenceScale)
+        }
 
         let initialKey = resolvedInitial.stableAppKey
         self.launchedApps[initialKey] = resolvedInitial
@@ -441,6 +466,56 @@ public final class RailSessionCoordinator {
 
         wireControllerCallbacks()
         self.menuBarController = RailMenuBarController(coordinator: self)
+        self.screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleScreenParametersChanged()
+            }
+        }
+    }
+
+    deinit {
+        if let screenParamsObserver {
+            NotificationCenter.default.removeObserver(screenParamsObserver)
+        }
+    }
+
+    private func resolveTargetScreen(preferExisting: Bool) -> NSScreen? {
+        if preferExisting {
+            if let refID = referenceDisplayID,
+               let matched = NSScreen.screens.first(where: { $0.winInMacDisplayID == refID }) {
+                return matched
+            }
+            if let visibleWinScreen = windowControllers.values.first(where: { $0.window?.isVisible == true })?.window?.screen {
+                return visibleWinScreen
+            }
+            return NSScreen.screens.first ?? NSScreen.main
+        }
+        return NSApp.keyWindow?.screen ?? NSScreen.screens.first ?? NSScreen.main
+    }
+
+    private func handleScreenParametersChanged() {
+        guard !isClosed else { return }
+        if let screen = resolveTargetScreen(preferExisting: true) {
+            let newDisplayID = screen.winInMacDisplayID
+            let newFrame = screen.visibleFrame
+            let newScale = screen.backingScaleFactor
+            let changed = (newDisplayID != referenceDisplayID)
+                || !newFrame.equalTo(referenceScreenFrame)
+                || abs(newScale - referenceScale) > 0.01
+            referenceDisplayID = newDisplayID
+            referenceScreenFrame = newFrame
+            referenceScale = newScale
+            if changed {
+                sessionController.requestResize(logicalSize: referenceScreenFrame.size, backingScale: referenceScale)
+                reconcileWindows(sessionController.railWindows)
+            }
+        } else {
+            reconcileWindows(sessionController.railWindows)
+        }
     }
 
     public var menuBarStatusSummary: String {
@@ -465,9 +540,11 @@ public final class RailSessionCoordinator {
     }
 
     public func startConnection(password: String) {
-        let screen = NSScreen.main ?? NSScreen.screens.first
-        referenceScreenFrame = screen?.visibleFrame ?? referenceScreenFrame
-        referenceScale = screen?.backingScaleFactor ?? referenceScale
+        if let screen = resolveTargetScreen(preferExisting: true) {
+            referenceDisplayID = screen.winInMacDisplayID
+            referenceScreenFrame = screen.visibleFrame
+            referenceScale = screen.backingScaleFactor
+        }
 
         sessionController.connect(
             password: password,
@@ -522,16 +599,7 @@ public final class RailSessionCoordinator {
     }
 
     public func openControlCenter() {
-        NSApp.activate(ignoringOtherApps: true)
-        for win in NSApp.windows where !(win is RailNativeWindow) && !(win.windowController is RemoteSessionWindowController) {
-            if win.title == "WinInMac" {
-                if win.isMiniaturized {
-                    win.deminiaturize(nil)
-                }
-                win.makeKeyAndOrderFront(nil)
-                return
-            }
-        }
+        SessionWindowManager.shared.openControlCenter()
     }
 
     public func focusAllVisibleWindows() -> Bool {
@@ -643,19 +711,31 @@ public final class RailSessionCoordinator {
         }
     }
 
+    public func hasActiveOrPendingLaunch(forAppKey appKey: String) -> Bool {
+        if hasVisibleWindow(forAppKey: appKey) {
+            return true
+        }
+        return pendingAppLaunches.contains { $0.app.stableAppKey == appKey }
+            || deferredAppsToExecute.contains { $0.stableAppKey == appKey }
+    }
+
     public func focusApp(appKey: String, specificWindowId: UInt32?) {
         guard !isClosed else { return }
-        if let specificWindowId, let wc = windowControllers[specificWindowId], let win = wc.window {
+        if let specificWindowId {
             if sessionController.railWindows[specificWindowId]?.isMinimized == true {
                 sessionController.restoreRailWindow(specificWindowId)
+                sessionController.activateRailWindow(specificWindowId, enabled: true)
+                return
             }
-            if win.isMiniaturized {
-                win.deminiaturize(nil)
+            if let wc = windowControllers[specificWindowId], let win = wc.window {
+                if win.isMiniaturized {
+                    win.deminiaturize(nil)
+                }
+                win.makeKeyAndOrderFront(nil)
+                win.makeFirstResponder(wc.surfaceView)
+                sessionController.activateRailWindow(specificWindowId, enabled: true)
+                return
             }
-            win.makeKeyAndOrderFront(nil)
-            win.makeFirstResponder(wc.surfaceView)
-            sessionController.activateRailWindow(specificWindowId, enabled: true)
-            return
         }
 
         let matchingIds = sessionController.railWindows.values
@@ -695,6 +775,8 @@ public final class RailSessionCoordinator {
         NSApp.activate(ignoringOtherApps: true)
         if sessionController.railWindows[windowId]?.isMinimized == true {
             sessionController.restoreRailWindow(windowId)
+            sessionController.activateRailWindow(windowId, enabled: true)
+            return
         }
         if let wc = windowControllers[windowId], let win = wc.window {
             if win.isMiniaturized {
@@ -723,6 +805,11 @@ public final class RailSessionCoordinator {
         }
         isClosed = true
 
+        if let observer = screenParamsObserver {
+            NotificationCenter.default.removeObserver(observer)
+            screenParamsObserver = nil
+        }
+
         menuBarController?.invalidate()
         menuBarController = nil
         closeLauncherWindow()
@@ -731,6 +818,7 @@ public final class RailSessionCoordinator {
         closeExecErrorWindow()
 
         for wc in windowControllers.values {
+            wc.surfaceView.resetMouseInsideState()
             wc.window?.delegate = nil
             wc.surfaceView.inputDelegate = nil
             wc.window?.orderOut(nil)
@@ -758,6 +846,7 @@ public final class RailSessionCoordinator {
         sessionController.onRailExecResult = nil
         sessionController.onRailShortcutMappingChanged = nil
         sessionController.onRailCursorUpdated = nil
+        sessionController.onRailCapsLockSynced = nil
         cancellables.removeAll()
 
         sharedFramebuffer.reset()
@@ -796,6 +885,9 @@ public final class RailSessionCoordinator {
             for wc in self.windowControllers.values {
                 wc.surfaceView.updateRemoteCursor(state)
             }
+        }
+        sessionController.onRailCapsLockSynced = { [weak self] capsOn in
+            self?.sharedShortcutTranslator.syncCapsLockState(capsOn)
         }
         sessionController.$remoteSize
             .receive(on: DispatchQueue.main)
@@ -1002,7 +1094,7 @@ public final class RailSessionCoordinator {
             }
             for wc in windowControllers.values where wc.window?.isVisible == true {
                 if result.fullRefresh || wc.surfaceView.remoteWindowRect.intersects(result.dirtyRect) {
-                    wc.surfaceView.needsDisplay = true
+                    wc.surfaceView.markSharedFrameDirty()
                 }
             }
         }
@@ -1036,6 +1128,9 @@ public final class RailSessionCoordinator {
             requestedAppIdWindows.remove(removedId)
             if let wc = windowControllers.removeValue(forKey: removedId) {
                 wc.window?.orderOut(nil)
+                wc.surfaceView.resetMouseInsideState()
+                wc.window?.delegate = nil
+                wc.surfaceView.inputDelegate = nil
                 wc.window?.close()
             }
         }
@@ -1054,14 +1149,20 @@ public final class RailSessionCoordinator {
                     shortcutTranslator: sharedShortcutTranslator,
                     shortcutMappingEnabled: sessionController.profile.shortcutMappingEnabled,
                     inputDelegate: self,
-                    onBecameKey: { [weak self] winId in
+                    shouldOrderFrontWithoutActivating: { [weak self] in
+                        guard let self else { return true }
+                        return !NSApp.isActive || self.isModalWindowKey
+                    },
+                    onBecameKey: { [weak self] winId, suppressActivateEcho in
                         guard let self, !self.isClosed else { return }
                         SessionWindowManager.shared.setFocused(profileID: self.sessionController.profile.id)
                         self.sessionController.syncKeyboardLockState()
                         self.sessionController.syncClipboardFromMacIfNeeded()
-                        self.sessionController.activateRailWindow(winId, enabled: true)
+                        if !suppressActivateEcho {
+                            self.sessionController.activateRailWindow(winId, enabled: true)
+                        }
                     },
-                    onResignedKey: { [weak self] _ in
+                    onResignedKey: { [weak self] resignedWindowId in
                         guard let self, !self.isClosed else { return }
                         DispatchQueue.main.async { [weak self] in
                             guard let self, !self.isClosed else { return }
@@ -1070,6 +1171,7 @@ public final class RailSessionCoordinator {
                             if !stillInsideRail {
                                 SessionWindowManager.shared.clearFocusIfMatching(profileID: self.sessionController.profile.id)
                                 self.sessionController.releaseAllStuckKeys()
+                                self.sessionController.activateRailWindow(resignedWindowId, enabled: false)
                             }
                         }
                     },
@@ -1094,6 +1196,9 @@ public final class RailSessionCoordinator {
                ownerWin.isVisible {
                 childWin.order(.above, relativeTo: ownerWin.windowNumber)
             }
+        }
+        for modalWin in modalWindows {
+            modalWin.orderFront(nil)
         }
 
         visibleWindowCount = windowControllers.values.filter { $0.window?.isVisible == true }.count
@@ -1279,17 +1384,31 @@ public final class RailSessionCoordinator {
 
     private func applyZOrder(activeWindowId: UInt32, orderedIds: [UInt32]) {
         guard !isClosed, NSApp.isActive else { return }
-        for id in orderedIds.reversed() where id != activeWindowId {
-            if let win = windowControllers[id]?.window, win.isVisible {
+        if !isModalWindowKey {
+            for id in orderedIds.reversed() {
+                if let win = windowControllers[id]?.window, win.isVisible {
+                    win.orderFront(nil)
+                }
+            }
+            if activeWindowId != 0,
+               !orderedIds.contains(activeWindowId),
+               let wc = windowControllers[activeWindowId],
+               let win = wc.window,
+               win.isVisible,
+               win.canBecomeKey {
                 win.orderFront(nil)
             }
+            for (id, model) in sessionController.railWindows where model.isVisibleOnMac && model.ownerWindowId != 0 {
+                if let childWin = windowControllers[id]?.window,
+                   childWin.isVisible,
+                   let ownerWin = windowControllers[model.ownerWindowId]?.window,
+                   ownerWin.isVisible {
+                    childWin.order(.above, relativeTo: ownerWin.windowNumber)
+                }
+            }
         }
-        if activeWindowId != 0,
-           let wc = windowControllers[activeWindowId],
-           let win = wc.window,
-           win.isVisible,
-           win.canBecomeKey {
-            win.orderFront(nil)
+        for modalWin in modalWindows {
+            modalWin.orderFront(nil)
         }
     }
 }

@@ -224,4 +224,91 @@ final class ShortcutTranslatorTests: XCTestCase {
         ]))
         XCTAssertFalse(translator.pressedScancodes.contains(.lShift))
     }
+
+    func testFnFFullscreenShortcutPassesToMacOSWithoutAffectingNavigationKeys() {
+        let translator = ShortcutTranslator()
+        XCTAssertEqual(
+            translator.handleKeyDown(keyCode: UInt16(kVK_ANSI_F), modifiers: [.function], shortcutMappingEnabled: true),
+            .passToMacOS
+        )
+        XCTAssertEqual(
+            translator.handleKeyDown(keyCode: UInt16(kVK_ANSI_F), modifiers: [.control, .command], shortcutMappingEnabled: false),
+            .passToMacOS
+        )
+        // Navigation keys always carry `.function` on macOS and must still reach Windows
+        XCTAssertEqual(
+            translator.handleKeyDown(keyCode: UInt16(kVK_UpArrow), modifiers: [.function], shortcutMappingEnabled: true),
+            .handled([RDPKeyEvent(scancode: .upArrow, isDown: true)])
+        )
+    }
+
+    func testSyncCapsLockStatePreventsDroppingFirstCapsLockToggleOff() {
+        let translator = ShortcutTranslator()
+        translator.syncCapsLockState(true)
+
+        let events = translator.handleFlagsChanged(keyCode: UInt16(kVK_CapsLock), modifiers: [])
+        XCTAssertEqual(events, [
+            RDPKeyEvent(scancode: .capsLock, isDown: true),
+            RDPKeyEvent(scancode: .capsLock, isDown: false)
+        ])
+    }
+
+    func testStaleHeldShiftIsReleasedBeforeMappedCommandShortcut() {
+        let translator = ShortcutTranslator()
+        _ = translator.handleFlagsChanged(keyCode: UInt16(kVK_Shift), modifiers: [.shift])
+        XCTAssertTrue(translator.pressedScancodes.contains(.lShift))
+
+        let action = translator.handleKeyDown(
+            keyCode: UInt16(kVK_ANSI_C),
+            modifiers: [.command],
+            shortcutMappingEnabled: true
+        )
+        XCTAssertEqual(action, .handled([
+            RDPKeyEvent(scancode: .lShift, isDown: false),
+            RDPKeyEvent(scancode: .lCtrl, isDown: true),
+            RDPKeyEvent(scancode: .keyC, isDown: true),
+            RDPKeyEvent(scancode: .keyC, isDown: false),
+            RDPKeyEvent(scancode: .lCtrl, isDown: false)
+        ]))
+        XCTAssertFalse(translator.pressedScancodes.contains(.lShift))
+    }
+
+    func testStaleHeldCtrlAndAltReconcileBeforeSynthesizingMappedCommandShortcuts() {
+        let translator = ShortcutTranslator()
+        // Stale Ctrl before Cmd+C must still synthesize Ctrl+C rather than leaking bare 'c'
+        _ = translator.handleFlagsChanged(keyCode: UInt16(kVK_Control), modifiers: [.control])
+        XCTAssertTrue(translator.pressedScancodes.contains(.lCtrl))
+
+        let copyAction = translator.handleKeyDown(
+            keyCode: UInt16(kVK_ANSI_C),
+            modifiers: [.command],
+            shortcutMappingEnabled: true
+        )
+        XCTAssertEqual(copyAction, .handled([
+            RDPKeyEvent(scancode: .lCtrl, isDown: false),
+            RDPKeyEvent(scancode: .lCtrl, isDown: true),
+            RDPKeyEvent(scancode: .keyC, isDown: true),
+            RDPKeyEvent(scancode: .keyC, isDown: false),
+            RDPKeyEvent(scancode: .lCtrl, isDown: false)
+        ]))
+        XCTAssertFalse(translator.pressedScancodes.contains(.lCtrl))
+
+        // Stale Alt before Cmd+[ must still synthesize Alt+Left rather than leaking bare LeftArrow
+        _ = translator.handleFlagsChanged(keyCode: UInt16(kVK_Option), modifiers: [.option])
+        XCTAssertTrue(translator.pressedScancodes.contains(.lAlt))
+
+        let backAction = translator.handleKeyDown(
+            keyCode: UInt16(kVK_ANSI_LeftBracket),
+            modifiers: [.command],
+            shortcutMappingEnabled: true
+        )
+        XCTAssertEqual(backAction, .handled([
+            RDPKeyEvent(scancode: .lAlt, isDown: false),
+            RDPKeyEvent(scancode: .lAlt, isDown: true),
+            RDPKeyEvent(scancode: .leftArrow, isDown: true),
+            RDPKeyEvent(scancode: .leftArrow, isDown: false),
+            RDPKeyEvent(scancode: .lAlt, isDown: false)
+        ]))
+        XCTAssertFalse(translator.pressedScancodes.contains(.lAlt))
+    }
 }

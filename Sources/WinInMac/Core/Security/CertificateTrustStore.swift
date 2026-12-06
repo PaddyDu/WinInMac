@@ -37,6 +37,7 @@ public final class CertificateTrustStore: @unchecked Sendable {
     private let fileURL: URL
     private let lock = NSLock()
     private var records: [String: TrustedCertificateRecord] = [:]
+    private var loadFailedWithIOError = false
 
     public init(fileURL: URL? = nil) {
         if let fileURL {
@@ -56,6 +57,7 @@ public final class CertificateTrustStore: @unchecked Sendable {
     public func evaluate(host: String, port: Int, fingerprint: String) -> CertificateTrustEvaluation {
         lock.lock()
         defer { lock.unlock() }
+        reloadIfNeededLocked()
 
         let key = Self.hostKey(host: host, port: port)
         let normalized = normalizeFingerprint(fingerprint)
@@ -85,6 +87,7 @@ public final class CertificateTrustStore: @unchecked Sendable {
     ) {
         lock.lock()
         defer { lock.unlock() }
+        reloadIfNeededLocked()
 
         let normalized = normalizeFingerprint(fingerprint)
         guard !normalized.isEmpty else { return }
@@ -104,6 +107,7 @@ public final class CertificateTrustStore: @unchecked Sendable {
     public func remove(host: String, port: Int) {
         lock.lock()
         defer { lock.unlock() }
+        reloadIfNeededLocked()
         let key = Self.hostKey(host: host, port: port)
         records.removeValue(forKey: key)
         persistLocked()
@@ -119,20 +123,66 @@ public final class CertificateTrustStore: @unchecked Sendable {
 
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             records = [:]
+            loadFailedWithIOError = false
+            return
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch {
+            AppLogger.security.error("Failed to read certificate trust store: \(error.localizedDescription, privacy: .public)")
+            records = [:]
+            loadFailedWithIOError = true
             return
         }
         do {
-            let data = try Data(contentsOf: fileURL)
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             records = try decoder.decode([String: TrustedCertificateRecord].self, from: data)
+            loadFailedWithIOError = false
         } catch {
-            AppLogger.security.error("Failed to load certificate trust store: \(error.localizedDescription, privacy: .public)")
+            AppLogger.security.error("Failed to decode certificate trust store: \(error.localizedDescription, privacy: .public)")
+            let backupName = "\(fileURL.lastPathComponent).corrupt-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(8))"
+            let backupURL = fileURL.deletingLastPathComponent().appendingPathComponent(backupName)
+            try? FileManager.default.moveItem(at: fileURL, to: backupURL)
             records = [:]
+            loadFailedWithIOError = false
+        }
+    }
+
+    private func reloadIfNeededLocked() {
+        guard loadFailedWithIOError else { return }
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            loadFailedWithIOError = false
+            return
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch {
+            AppLogger.security.error("Certificate trust store still unreadable: \(error.localizedDescription, privacy: .public)")
+            return
+        }
+        do {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let existingRecords = try decoder.decode([String: TrustedCertificateRecord].self, from: data)
+            records = existingRecords.merging(records) { _, new in new }
+            loadFailedWithIOError = false
+        } catch {
+            AppLogger.security.error("Failed to decode certificate trust store on reload: \(error.localizedDescription, privacy: .public)")
+            let backupName = "\(fileURL.lastPathComponent).corrupt-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(8))"
+            let backupURL = fileURL.deletingLastPathComponent().appendingPathComponent(backupName)
+            try? FileManager.default.moveItem(at: fileURL, to: backupURL)
+            loadFailedWithIOError = false
         }
     }
 
     private func persistLocked() {
+        guard !loadFailedWithIOError else {
+            AppLogger.security.error("Skipping trust store overwrite due to prior read failure")
+            return
+        }
         do {
             let dir = fileURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

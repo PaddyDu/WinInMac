@@ -240,7 +240,10 @@ public final class MetalRailSurfaceView: MTKView, MTKViewDelegate {
 
     public let windowId: UInt32
     public var remoteWindowRect: CGRect = .zero {
-        didSet { needsDisplay = true }
+        didSet {
+            hasUnpresentedFrame = true
+            needsDisplay = true
+        }
     }
     public var shortcutMappingEnabled: Bool = true
     public weak var inputDelegate: MetalRailSurfaceViewDelegate?
@@ -253,6 +256,9 @@ public final class MetalRailSurfaceView: MTKView, MTKViewDelegate {
     private var magnifyAccumulator: CGFloat = 0
     private var remoteCursorState: RemoteCursorState = .defaultArrow
     private var isMouseInside: Bool = false
+    private var hasUnpresentedFrame: Bool = false
+    private var retryDrawWorkItem: DispatchWorkItem?
+    nonisolated(unsafe) private var occlusionObserver: NSObjectProtocol?
 
     public init(
         frame frameRect: NSRect,
@@ -281,8 +287,86 @@ public final class MetalRailSurfaceView: MTKView, MTKViewDelegate {
         fatalError("init(coder:) has not been implemented")
     }
 
+    deinit {
+        retryDrawWorkItem?.cancel()
+        if let occlusionObserver {
+            NotificationCenter.default.removeObserver(occlusionObserver)
+        }
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let occlusionObserver {
+            NotificationCenter.default.removeObserver(occlusionObserver)
+            self.occlusionObserver = nil
+        }
+        if let window {
+            layer?.contentsScale = window.backingScaleFactor
+            occlusionObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          self.hasUnpresentedFrame,
+                          self.window?.occlusionState.contains(.visible) == true else {
+                        return
+                    }
+                    self.needsDisplay = true
+                }
+            }
+        } else {
+            resetMouseInsideState()
+        }
+    }
+
+    public override func viewDidHide() {
+        super.viewDidHide()
+        resetMouseInsideState()
+    }
+
+    public override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        if let scale = window?.backingScaleFactor {
+            layer?.contentsScale = scale
+        }
+        if sharedFramebuffer.texture != nil {
+            hasUnpresentedFrame = true
+            needsDisplay = true
+        }
+    }
+
     public override var acceptsFirstResponder: Bool { true }
     public override var isOpaque: Bool { false }
+
+    public func markSharedFrameDirty() {
+        hasUnpresentedFrame = true
+        needsDisplay = true
+    }
+
+    public func resetMouseInsideState() {
+        let wasInside = isMouseInside
+        isMouseInside = false
+        if wasInside && NSApp.isActive && !isPointerOverAnotherRailWindow() {
+            NSCursor.arrow.set()
+        }
+    }
+
+    private func isTopmostWindowUnderPointer() -> Bool {
+        guard let window, window.isVisible, !window.isMiniaturized else { return false }
+        let topNumber = NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0)
+        return topNumber == window.windowNumber
+    }
+
+    private func isPointerOverAnotherRailWindow() -> Bool {
+        let topNumber = NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0)
+        guard topNumber > 0,
+              let topWin = NSApp.window(withWindowNumber: topNumber) else {
+            return false
+        }
+        return topWin !== self.window && topWin.className.contains("RailNativeWindow")
+    }
 
     public override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -302,7 +386,7 @@ public final class MetalRailSurfaceView: MTKView, MTKViewDelegate {
     public func updateRemoteCursor(_ state: RemoteCursorState) {
         remoteCursorState = state
         window?.invalidateCursorRects(for: self)
-        if isMouseInside && NSApp.isActive {
+        if isMouseInside && NSApp.isActive && isTopmostWindowUnderPointer() {
             applyCurrentCursor()
         }
     }
@@ -327,21 +411,47 @@ public final class MetalRailSurfaceView: MTKView, MTKViewDelegate {
     }
 
     public override func cursorUpdate(with event: NSEvent) {
+        guard isTopmostWindowUnderPointer() else { return }
         applyCurrentCursor()
     }
 
     public override func mouseEntered(with event: NSEvent) {
         isMouseInside = true
+        guard isTopmostWindowUnderPointer() else { return }
         applyCurrentCursor()
     }
 
     public override func mouseExited(with event: NSEvent) {
         isMouseInside = false
-        NSCursor.arrow.set()
+        if !isPointerOverAnotherRailWindow() {
+            NSCursor.arrow.set()
+        }
     }
 
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        if size.width > 0 && size.height > 0 && sharedFramebuffer.texture != nil {
+            hasUnpresentedFrame = true
+        }
         needsDisplay = true
+    }
+
+    private func scheduleDeferredRedraw() {
+        guard retryDrawWorkItem == nil,
+              hasUnpresentedFrame,
+              window?.isVisible == true,
+              window?.isMiniaturized == false,
+              window?.occlusionState.contains(.visible) == true else {
+            return
+        }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.retryDrawWorkItem = nil
+            if self.hasUnpresentedFrame {
+                self.needsDisplay = true
+            }
+        }
+        retryDrawWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.016, execute: item)
     }
 
     public func draw(in view: MTKView) {
@@ -353,6 +463,9 @@ public final class MetalRailSurfaceView: MTKView, MTKViewDelegate {
               let descriptor = currentRenderPassDescriptor,
               let commandBuffer = commandQueue.makeCommandBuffer(),
               let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else {
+            if drawableSize.width > 0 && drawableSize.height > 0 {
+                scheduleDeferredRedraw()
+            }
             return
         }
 
@@ -360,25 +473,34 @@ public final class MetalRailSurfaceView: MTKView, MTKViewDelegate {
            remoteWindowRect.width > 0,
            remoteWindowRect.height > 0 {
             let desktopSize = CGSize(width: texture.width, height: texture.height)
-            let uv = RailCoordinateMapper.metalUVRect(
-                forRemoteRect: remoteWindowRect,
-                remoteDesktopSize: desktopSize
+            let clamped = RailCoordinateMapper.clampedRemoteRect(
+                for: remoteWindowRect,
+                in: desktopSize
             )
-            var uniforms = QuadUniforms(
-                scale: SIMD2<Float>(1.0, 1.0),
-                offset: .zero,
-                uvOrigin: uv.origin,
-                uvSize: uv.size
-            )
-            encoder.setRenderPipelineState(pipelineState)
-            encoder.setVertexBytes(&uniforms, length: MemoryLayout<QuadUniforms>.stride, index: 0)
-            encoder.setFragmentTexture(texture, index: 0)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            if clamped.width > 0, clamped.height > 0 {
+                let uv = RailCoordinateMapper.metalUVRect(
+                    forRemoteRect: remoteWindowRect,
+                    remoteDesktopSize: desktopSize
+                )
+                var uniforms = QuadUniforms(
+                    scale: SIMD2<Float>(1.0, 1.0),
+                    offset: .zero,
+                    uvOrigin: uv.origin,
+                    uvSize: uv.size
+                )
+                encoder.setRenderPipelineState(pipelineState)
+                encoder.setVertexBytes(&uniforms, length: MemoryLayout<QuadUniforms>.stride, index: 0)
+                encoder.setFragmentTexture(texture, index: 0)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            }
         }
 
         encoder.endEncoding()
         commandBuffer.present(drawable)
         commandBuffer.commit()
+        hasUnpresentedFrame = false
+        retryDrawWorkItem?.cancel()
+        retryDrawWorkItem = nil
     }
 
     // MARK: - Keyboard Input
