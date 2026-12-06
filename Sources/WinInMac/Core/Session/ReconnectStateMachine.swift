@@ -39,7 +39,7 @@ public enum ReconnectAction: Equatable, Sendable {
 
 /// Bounded reconnect & honest session-recovery state machine (P0-05).
 public final class ReconnectStateMachine {
-    public static let backoffScheduleSeconds = [1, 2, 4, 6, 8]
+    public static let backoffScheduleSeconds = [1, 2, 4, 8, 12, 16]
     public static let maxAttempts = backoffScheduleSeconds.count
 
     public private(set) var state: SessionState = .disconnected
@@ -49,8 +49,29 @@ public final class ReconnectStateMachine {
     private var awaitingReconnectSessionIdVerification: Bool = false
     private var currentAttempt: Int = 0
     private var isSleeping: Bool = false
+    private var isNetworkOffline: Bool = false
 
     public init() {}
+
+    public static func shouldClearReconnectCookie(
+        isRemoteLogoff: Bool,
+        isIdleTimeout: Bool,
+        failedWithReconnectCookie: Bool
+    ) -> Bool {
+        isRemoteLogoff || isIdleTimeout || failedWithReconnectCookie
+    }
+
+    public static func shouldTreatAsAuthFailure(
+        isAuthFailure: Bool,
+        failedWithReconnectCookie: Bool,
+        hasPasswordInMemory: Bool
+    ) -> Bool {
+        guard isAuthFailure else { return false }
+        if failedWithReconnectCookie && hasPasswordInMemory {
+            return false
+        }
+        return true
+    }
 
     @discardableResult
     public func startConnect() -> ReconnectAction {
@@ -171,7 +192,19 @@ public final class ReconnectStateMachine {
             return .cancelPendingWork
         }
 
+        if isNetworkOffline {
+            state = .reconnecting(attempt: max(1, currentAttempt), maxAttempts: Self.maxAttempts, nextRetrySeconds: 0)
+            return .cancelPendingWork
+        }
+
         return advanceReconnectAttempt(fallbackError: errorMessage)
+    }
+
+    @discardableResult
+    public func didDisconnectByIdleTimeout() -> ReconnectAction {
+        currentAttempt = 0
+        state = .disconnected
+        return .cancelPendingWork
     }
 
     public func systemWillSleep() -> ReconnectAction {
@@ -186,19 +219,25 @@ public final class ReconnectStateMachine {
         case .connected, .reconnecting:
             currentAttempt = 1
             state = .reconnecting(attempt: 1, maxAttempts: Self.maxAttempts, nextRetrySeconds: 0)
-            return .connectImmediately
+            return isNetworkOffline ? .cancelPendingWork : .connectImmediately
         default:
             return .none
         }
     }
 
     @discardableResult
-    public func networkBecameSatisfied() -> ReconnectAction {
-        guard !isSleeping else { return .none }
+    public func setNetworkAvailable(_ available: Bool) -> ReconnectAction {
+        isNetworkOffline = !available
+        guard available, !isSleeping else { return .none }
         if case .reconnecting = state {
             return .connectImmediately
         }
         return .none
+    }
+
+    @discardableResult
+    public func networkBecameSatisfied() -> ReconnectAction {
+        setNetworkAvailable(true)
     }
 
     @discardableResult

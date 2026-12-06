@@ -203,4 +203,96 @@ final class ReconnectStateMachineTests: XCTestCase {
         XCTAssertEqual(sm.state, .connected(displayMode: .native, notice: .connectedNewSessionWarning))
         XCTAssertEqual(sm.lastConnectedSessionId, 99)
     }
+
+    func testOfflineNetworkPausesRetryAttemptsAndResumesWhenNetworkReturns() {
+        let sm = ReconnectStateMachine()
+        sm.startConnect()
+        sm.didConnect(sessionId: 42, wasReconnectAttempt: false, usedReconnectCookie: false)
+
+        XCTAssertEqual(sm.setNetworkAvailable(false), .none)
+        for _ in 1...10 {
+            let action = sm.didDisconnect(
+                userInitiated: false,
+                isRemoteLogoff: false,
+                isAuthFailure: false,
+                isCertRejected: false,
+                errorMessage: "network down"
+            )
+            XCTAssertEqual(action, .cancelPendingWork)
+            XCTAssertTrue(sm.state.isReconnecting)
+        }
+
+        XCTAssertEqual(sm.setNetworkAvailable(true), .connectImmediately)
+    }
+
+    func testWakeWhileOfflineWaitsForNetworkSatisfied() {
+        let sm = ReconnectStateMachine()
+        sm.startConnect()
+        sm.didConnect(sessionId: 77, wasReconnectAttempt: false, usedReconnectCookie: false)
+
+        _ = sm.systemWillSleep()
+        _ = sm.setNetworkAvailable(false)
+        XCTAssertEqual(sm.systemDidWake(), .cancelPendingWork)
+        XCTAssertTrue(sm.state.isReconnecting)
+
+        XCTAssertEqual(sm.setNetworkAvailable(true), .connectImmediately)
+    }
+
+    func testIdleTimeoutDisconnectsCleanlyWithoutLosingSessionId() {
+        let sm = ReconnectStateMachine()
+        sm.startConnect()
+        sm.didConnect(sessionId: 88, wasReconnectAttempt: false, usedReconnectCookie: false)
+
+        let action = sm.didDisconnectByIdleTimeout()
+        XCTAssertEqual(action, .cancelPendingWork)
+        XCTAssertEqual(sm.state, .disconnected)
+        XCTAssertEqual(sm.lastConnectedSessionId, 88)
+        XCTAssertTrue(sm.hasEverConnected)
+    }
+
+    func testReconnectCookieFallbackPolicies() {
+        XCTAssertTrue(
+            ReconnectStateMachine.shouldClearReconnectCookie(
+                isRemoteLogoff: false,
+                isIdleTimeout: false,
+                failedWithReconnectCookie: true
+            )
+        )
+        XCTAssertTrue(
+            ReconnectStateMachine.shouldClearReconnectCookie(
+                isRemoteLogoff: false,
+                isIdleTimeout: true,
+                failedWithReconnectCookie: false
+            )
+        )
+        XCTAssertFalse(
+            ReconnectStateMachine.shouldClearReconnectCookie(
+                isRemoteLogoff: false,
+                isIdleTimeout: false,
+                failedWithReconnectCookie: false
+            )
+        )
+
+        XCTAssertFalse(
+            ReconnectStateMachine.shouldTreatAsAuthFailure(
+                isAuthFailure: true,
+                failedWithReconnectCookie: true,
+                hasPasswordInMemory: true
+            )
+        )
+        XCTAssertTrue(
+            ReconnectStateMachine.shouldTreatAsAuthFailure(
+                isAuthFailure: true,
+                failedWithReconnectCookie: false,
+                hasPasswordInMemory: true
+            )
+        )
+        XCTAssertTrue(
+            ReconnectStateMachine.shouldTreatAsAuthFailure(
+                isAuthFailure: true,
+                failedWithReconnectCookie: true,
+                hasPasswordInMemory: false
+            )
+        )
+    }
 }

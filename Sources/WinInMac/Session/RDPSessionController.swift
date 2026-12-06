@@ -1303,6 +1303,26 @@ public final class RDPSessionController: ObservableObject {
             return
         }
 
+        if activePassword.isEmpty && profile.savePassword && !lastFailureWasAuth,
+           let saved = try? KeychainStore.shared.loadPassword(for: profile.id),
+           !saved.isEmpty {
+            activePassword = saved
+        }
+        if activePassword.isEmpty && isReconnectAttempt {
+            lastFailureWasAuth = true
+            showingPasswordReentry = true
+            let action = stateMachine.didDisconnect(
+                userInitiated: false,
+                isRemoteLogoff: false,
+                isAuthFailure: true,
+                isCertRejected: false,
+                errorMessage: "需要重新输入密码以恢复连接。"
+            )
+            syncStateFromMachine()
+            executeReconnectAction(action)
+            return
+        }
+
         sessionGeneration &+= 1
         let expectedGen = sessionGeneration
         let proxy = CallbackProxy(controller: self, generation: expectedGen)
@@ -1804,6 +1824,7 @@ public final class RDPSessionController: ObservableObject {
             usedReconnectCookie: usedReconnectCookieInCurrentAttempt
         )
         isReconnectAttempt = false
+        usedReconnectCookieInCurrentAttempt = false
         syncStateFromMachine()
         scheduleAutoDismissForRestoredNotice()
         startClipboardPollingIfNeeded()
@@ -1826,26 +1847,52 @@ public final class RDPSessionController: ObservableObject {
         isCertRejected: Bool,
         message: String
     ) {
+        let failedWithReconnectCookie = usedReconnectCookieInCurrentAttempt
+        usedReconnectCookieInCurrentAttempt = false
+
         stopClipboardPolling()
         releaseAllStuckKeys()
         teardownRDPSession()
-        lastFailureWasAuth = isAuthFailure
-        if isAuthFailure {
+
+        let isIdleTimeout = !isRemoteLogoff && (
+            errorName.localizedCaseInsensitiveContains("IDLE_TIMEOUT") || errorCode == 0x00010003
+        )
+        let effectiveAuthFailure = ReconnectStateMachine.shouldTreatAsAuthFailure(
+            isAuthFailure: isAuthFailure,
+            failedWithReconnectCookie: failedWithReconnectCookie,
+            hasPasswordInMemory: !activePassword.isEmpty
+        )
+
+        lastFailureWasAuth = effectiveAuthFailure
+        if effectiveAuthFailure {
             activePassword = ""
         }
 
-        if isRemoteLogoff {
+        if ReconnectStateMachine.shouldClearReconnectCookie(
+            isRemoteLogoff: isRemoteLogoff,
+            isIdleTimeout: isIdleTimeout,
+            failedWithReconnectCookie: failedWithReconnectCookie
+        ) {
             hasReconnectCookie = false
             reconnectLogonId = 0
             reconnectRandomBits = [UInt8](repeating: 0, count: 16)
+        }
+        if isRemoteLogoff {
             currentSessionId = nil
         }
 
-        AppLogger.rdp.info("Session disconnected code=\(errorCode, privacy: .public) name=\(errorName, privacy: .public) logoff=\(isRemoteLogoff, privacy: .public)")
+        AppLogger.rdp.info("Session disconnected code=\(errorCode, privacy: .public) name=\(errorName, privacy: .public) logoff=\(isRemoteLogoff, privacy: .public) idle=\(isIdleTimeout, privacy: .public) cookieFailed=\(failedWithReconnectCookie, privacy: .public)")
+
+        if isIdleTimeout && !userInitiatedDisconnect {
+            let action = stateMachine.didDisconnectByIdleTimeout()
+            syncStateFromMachine()
+            executeReconnectAction(action)
+            return
+        }
 
         let friendlyError = humanReadableError(
             errorCode: errorCode,
-            isAuthFailure: isAuthFailure,
+            isAuthFailure: effectiveAuthFailure,
             isCertRejected: isCertRejected,
             fallback: message
         )
@@ -1853,7 +1900,7 @@ public final class RDPSessionController: ObservableObject {
         let action = stateMachine.didDisconnect(
             userInitiated: userInitiatedDisconnect,
             isRemoteLogoff: isRemoteLogoff,
-            isAuthFailure: isAuthFailure,
+            isAuthFailure: effectiveAuthFailure,
             isCertRejected: isCertRejected,
             errorMessage: friendlyError
         )
@@ -2459,19 +2506,26 @@ public final class RDPSessionController: ObservableObject {
                 guard let self else { return }
                 let action = self.stateMachine.systemDidWake()
                 self.syncStateFromMachine()
-                if action == .connectImmediately {
+                switch action {
+                case .connectImmediately:
                     self.teardownRDPSession()
                     self.wakeConnectWorkItem?.cancel()
                     let workItem = DispatchWorkItem { [weak self] in
                         guard let self,
                               !self.userInitiatedDisconnect,
+                              self.lastNetworkStatus != .unsatisfied,
                               self.rdpSession == nil,
                               (self.sessionState.isReconnecting || self.sessionState == .connecting) else { return }
                         self.isReconnectAttempt = true
                         self.beginRDPSession(usingReconnectCookie: self.hasReconnectCookie)
                     }
                     self.wakeConnectWorkItem = workItem
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: workItem)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: workItem)
+                case .cancelPendingWork:
+                    self.executeReconnectAction(.cancelPendingWork)
+                    self.teardownRDPSession()
+                case .none, .scheduleRetry:
+                    break
                 }
             }
         }
@@ -2483,9 +2537,17 @@ public final class RDPSessionController: ObservableObject {
                 guard let self else { return }
                 let previousStatus = self.lastNetworkStatus
                 self.lastNetworkStatus = status
-                guard status == .satisfied, previousStatus != .satisfied else { return }
+                let action = self.stateMachine.setNetworkAvailable(status == .satisfied)
+                self.syncStateFromMachine()
+                if status != .satisfied {
+                    self.reconnectTimer?.invalidate()
+                    self.reconnectTimer = nil
+                    self.wakeConnectWorkItem?.cancel()
+                    self.wakeConnectWorkItem = nil
+                    return
+                }
+                guard previousStatus != .satisfied else { return }
                 guard self.rdpSession == nil else { return }
-                let action = self.stateMachine.networkBecameSatisfied()
                 if action == .connectImmediately {
                     self.reconnectTimer?.invalidate()
                     self.reconnectTimer = nil
@@ -2503,6 +2565,8 @@ public final class RDPSessionController: ObservableObject {
     private func executeReconnectAction(_ action: ReconnectAction) {
         reconnectTimer?.invalidate()
         reconnectTimer = nil
+        wakeConnectWorkItem?.cancel()
+        wakeConnectWorkItem = nil
 
         switch action {
         case .none, .cancelPendingWork:

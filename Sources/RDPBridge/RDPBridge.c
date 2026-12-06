@@ -14,6 +14,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__APPLE__)
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#endif
+
 #define WIM_MAX_CLIPBOARD_BYTES (4u * 1024u * 1024u)
 #define WIM_MAX_CLIPBOARD_IMAGE_BYTES (32u * 1024u * 1024u)
 #define WIM_MAX_LOCAL_FILE_CHUNK (4u * 1024u * 1024u)
@@ -1780,6 +1786,37 @@ static DWORD wim_verify_changed_certificate_ex(freerdp* instance,
 
 /* MARK: - Lifecycle Callbacks */
 
+static void wim_apply_macos_tcp_keepalive(rdpContext* context) {
+#if defined(__APPLE__) && defined(TCP_KEEPALIVE)
+    if (!context) return;
+    HANDLE handles[MAXIMUM_WAIT_OBJECTS];
+    DWORD count = freerdp_get_event_handles(context, handles, MAXIMUM_WAIT_OBJECTS);
+    for (DWORD i = 0; i < count; i++) {
+        int fd = GetEventFileDescriptor(handles[i]);
+        if (fd < 0) continue;
+        int sockType = 0;
+        socklen_t sockLen = sizeof(sockType);
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &sockType, &sockLen) != 0 || sockType != SOCK_STREAM) {
+            continue;
+        }
+        int on = 1;
+        int idleSeconds = 30;
+        int intervalSeconds = 10;
+        int maxProbes = 5;
+        (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idleSeconds, sizeof(idleSeconds));
+#ifdef TCP_KEEPINTVL
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intervalSeconds, sizeof(intervalSeconds));
+#endif
+#ifdef TCP_KEEPCNT
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &maxProbes, sizeof(maxProbes));
+#endif
+    }
+#else
+    (void)context;
+#endif
+}
+
 static BOOL wim_pre_connect(freerdp* instance) {
     rdpContext* context = instance->context;
     PubSub_SubscribeChannelConnected(context->pubSub, wim_on_channel_connected);
@@ -1829,6 +1866,8 @@ static BOOL wim_post_connect(freerdp* instance) {
         update->window->MonitoredDesktop = wim_monitored_desktop;
         update->window->NonMonitoredDesktop = wim_non_monitored_desktop;
     }
+
+    wim_apply_macos_tcp_keepalive(instance->context);
 
     pthread_mutex_lock(&session->channelLock);
     atomic_store(&session->isConnected, true);
@@ -1887,7 +1926,6 @@ static bool wim_is_remote_logoff_error(UINT32 code) {
     switch (code) {
         case FREERDP_ERROR_RPC_INITIATED_LOGOFF:
         case FREERDP_ERROR_LOGOFF_BY_USER:
-        case FREERDP_ERROR_IDLE_TIMEOUT:
         case FREERDP_ERROR_LOGON_TIMEOUT:
             return true;
         default:
@@ -2108,6 +2146,11 @@ WIMRDPSession* wim_rdp_session_create(const WIMRDPConfig* config, WIMRDPCallback
     freerdp_settings_set_bool(settings, FreeRDP_RedirectClipboard, TRUE);
     freerdp_settings_set_uint32(settings, FreeRDP_ClipboardFeatureMask, CLIPRDR_FLAG_DEFAULT_MASK);
     freerdp_settings_set_bool(settings, FreeRDP_AutoReconnectionEnabled, TRUE);
+    freerdp_settings_set_bool(settings, FreeRDP_TcpKeepAlive, TRUE);
+    freerdp_settings_set_uint32(settings, FreeRDP_TcpKeepAliveDelay, 30);
+    freerdp_settings_set_uint32(settings, FreeRDP_TcpKeepAliveInterval, 10);
+    freerdp_settings_set_uint32(settings, FreeRDP_TcpKeepAliveRetries, 5);
+    freerdp_settings_set_uint32(settings, FreeRDP_TcpConnectTimeout, 10000);
     freerdp_settings_set_uint32(settings, FreeRDP_PointerCacheSize, 64);
     freerdp_settings_set_uint32(settings, FreeRDP_LargePointerFlag, LARGE_POINTER_FLAG_96x96 | LARGE_POINTER_FLAG_384x384);
 
