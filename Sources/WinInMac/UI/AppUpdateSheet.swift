@@ -21,6 +21,7 @@ public struct AppUpdateSheet: View {
         }
         .padding(20)
         .frame(width: 450)
+        .interactiveDismissDisabled(updateManager.isInstallingUpdate)
     }
 
     @ViewBuilder

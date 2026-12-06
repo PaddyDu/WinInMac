@@ -174,8 +174,9 @@ public struct ControlCenterView: View {
                 updateManager.checkForUpdatesInBackgroundIfNeeded()
             }
         }
-        .onChange(of: updateManager.presentUpdateSheetToken) { _, token in
+        .onChange(of: updateManager.presentUpdateSheetToken, initial: true) { _, token in
             guard token != nil else { return }
+            updateManager.presentUpdateSheetToken = nil
             presentSheet(.appUpdate)
         }
         .onChange(of: dockBridge.pendingPasswordLaunch, initial: true) { _, request in
@@ -540,6 +541,7 @@ public struct ControlCenterView: View {
 
             if let release = updateManager.availableUpdate {
                 Button {
+                    updateManager.prepareToPresentAvailableUpdate()
                     presentSheet(.appUpdate)
                 } label: {
                     Text("new")

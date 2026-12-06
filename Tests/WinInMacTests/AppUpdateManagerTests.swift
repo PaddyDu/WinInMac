@@ -134,4 +134,42 @@ final class AppUpdateManagerTests: XCTestCase {
             valid
         )
     }
+
+    func testExtractExpectedSHA256PrefersMatchingAssetLine() throws {
+        let x86Hash = "1111111111111111111111111111111111111111111111111111111111111111"
+        let armHash = "2222222222222222222222222222222222222222222222222222222222222222"
+        let body = """
+        - **SHA-256 (`WinInMac-x86_64.dmg`)**: `\(x86Hash)`
+        - **SHA-256 (`WinInMac-arm64.dmg`)**: `\(armHash)`
+        """
+
+        XCTAssertEqual(
+            GitHubReleaseParser.extractExpectedSHA256(from: body, preferredAssetName: "WinInMac-arm64.dmg"),
+            armHash
+        )
+        XCTAssertEqual(
+            GitHubReleaseParser.extractExpectedSHA256(from: body, preferredAssetName: "WinInMac-other.dmg"),
+            x86Hash
+        )
+
+        let json = """
+        {
+          "tag_name": "v0.1.5",
+          "name": "WinInMac v0.1.5",
+          "body": \(String(data: try JSONEncoder().encode(body), encoding: .utf8)!),
+          "html_url": "https://github.com/PaddyDu/WinInMac/releases/tag/v0.1.5",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "WinInMac-arm64.dmg",
+              "size": 6700000,
+              "browser_download_url": "https://github.com/PaddyDu/WinInMac/releases/download/v0.1.5/WinInMac-arm64.dmg"
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let parsed = try GitHubReleaseParser.parseRelease(from: json)
+        XCTAssertEqual(parsed?.expectedSHA256, armHash)
+    }
 }

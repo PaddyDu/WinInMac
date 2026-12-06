@@ -69,9 +69,10 @@ private struct WinInMacCommands: Commands {
 
         CommandGroup(after: .appInfo) {
             Button(updateManager.availableUpdate.map { "更新到 \($0.displayVersion)…" } ?? "检查更新…") {
+                let hasKnownUpdate = updateManager.availableUpdate != nil
                 openWindow(id: "control-center")
                 windowManager.openControlCenter()
-                updateManager.requestManualCheckAndPresentSheet()
+                updateManager.requestManualCheckAndPresentSheet(forceRecheck: !hasKnownUpdate)
             }
         }
 

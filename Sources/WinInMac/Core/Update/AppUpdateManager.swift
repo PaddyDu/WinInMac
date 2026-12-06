@@ -144,23 +144,34 @@ public enum GitHubReleaseParser {
             || host.hasSuffix(".githubusercontent.com")
     }
 
-    public static func extractExpectedSHA256(from body: String) -> String? {
+    public static func extractExpectedSHA256(
+        from body: String,
+        preferredAssetName: String? = nil
+    ) -> String? {
         guard !body.isEmpty else { return nil }
         let hexPattern = "(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])"
         guard let regex = try? NSRegularExpression(pattern: hexPattern) else {
             return nil
         }
 
+        var candidates: [(lineLower: String, hash: String)] = []
         for rawLine in body.components(separatedBy: .newlines) {
             let lower = rawLine.lowercased()
             guard lower.contains("sha-256") || lower.contains("sha256") else { continue }
             let range = NSRange(rawLine.startIndex..., in: rawLine)
             if let match = regex.firstMatch(in: rawLine, range: range),
                let hashRange = Range(match.range, in: rawLine) {
-                return String(rawLine[hashRange]).lowercased()
+                candidates.append((lineLower: lower, hash: String(rawLine[hashRange]).lowercased()))
             }
         }
-        return nil
+        guard !candidates.isEmpty else { return nil }
+
+        if let asset = preferredAssetName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !asset.isEmpty,
+           let matched = candidates.first(where: { $0.lineLower.contains(asset) }) {
+            return matched.hash
+        }
+        return candidates[0].hash
     }
 
     public static func parseRelease(from data: Data) throws -> AppReleaseInfo? {
@@ -206,7 +217,7 @@ public enum GitHubReleaseParser {
             dmgDownloadURL: preferredDmg?.url,
             dmgAssetName: preferredDmg?.asset.name,
             dmgSizeBytes: preferredDmg?.asset.size,
-            expectedSHA256: extractExpectedSHA256(from: body),
+            expectedSHA256: extractExpectedSHA256(from: body, preferredAssetName: preferredDmg?.asset.name),
             publishedAt: publishedDate
         )
     }
@@ -284,6 +295,11 @@ private final class DMGDownloadDelegate: NSObject, URLSessionDownloadDelegate {
         didFinishDownloadingTo location: URL
     ) {
         guard let cont = takeContinuation() else { return }
+        if let finalURL = downloadTask.response?.url,
+           finalURL.scheme?.lowercased() != "https" {
+            cont.resume(throwing: AppUpdateError.invalidResponse)
+            return
+        }
         if let http = downloadTask.response as? HTTPURLResponse,
            !(200...299).contains(http.statusCode) {
             cont.resume(throwing: http.statusCode == 403 || http.statusCode == 429 ? AppUpdateError.rateLimited : AppUpdateError.invalidResponse)
@@ -352,6 +368,13 @@ public final class AppUpdateManager: ObservableObject {
         SemanticVersion(currentVersionString) ?? SemanticVersion(major: 0, minor: 0, patch: 0)
     }
 
+    public var isInstallingUpdate: Bool {
+        if case .installing = state {
+            return true
+        }
+        return false
+    }
+
     private var isBusyInstalling: Bool {
         switch state {
         case .downloading, .installing:
@@ -372,10 +395,24 @@ public final class AppUpdateManager: ObservableObject {
         checkForUpdates(userInitiated: false)
     }
 
-    public func requestManualCheckAndPresentSheet() {
+    public func requestManualCheckAndPresentSheet(forceRecheck: Bool = true) {
         presentUpdateSheetToken = UUID()
         guard !isBusyInstalling else { return }
+        if !forceRecheck, let release = availableUpdate {
+            state = .available(release)
+            return
+        }
         checkForUpdates(userInitiated: true)
+    }
+
+    public func prepareToPresentAvailableUpdate() {
+        guard !isBusyInstalling, let release = availableUpdate else { return }
+        switch state {
+        case .failed, .idle:
+            state = .available(release)
+        default:
+            break
+        }
     }
 
     public func checkForUpdates(userInitiated: Bool) {
@@ -446,13 +483,21 @@ public final class AppUpdateManager: ObservableObject {
         NSWorkspace.shared.open(targetURL)
     }
 
-    public func cancelDownload() {
-        activeDownloadTask?.cancel()
-        activeInstallTask?.cancel()
+    private func cleanupActiveDownloadSession(cancel: Bool) {
+        if cancel {
+            activeDownloadTask?.cancel()
+            activeDownloadSession?.invalidateAndCancel()
+        } else {
+            activeDownloadSession?.finishTasksAndInvalidate()
+        }
         activeDownloadTask = nil
-        activeDownloadSession?.invalidateAndCancel()
         activeDownloadSession = nil
         activeDownloadDelegate = nil
+    }
+
+    public func cancelDownload() {
+        cleanupActiveDownloadSession(cancel: true)
+        activeInstallTask?.cancel()
         activeInstallTask = nil
 
         if let release = availableUpdate {
@@ -470,7 +515,7 @@ public final class AppUpdateManager: ObservableObject {
             return
         }
 
-        let targetAppURL = Bundle.main.bundleURL
+        let targetAppURL = Bundle.main.bundleURL.standardizedFileURL.resolvingSymlinksInPath()
         guard isTargetAppWritable(targetAppURL) else {
             state = .failed(message: AppUpdateError.targetNotWritable.localizedDescription, release: release)
             return
@@ -566,6 +611,7 @@ public final class AppUpdateManager: ObservableObject {
     }
 
     private func downloadDMG(from url: URL, release: AppReleaseInfo, fallbackTotalBytes: Int64) async throws -> URL {
+        defer { cleanupActiveDownloadSession(cancel: false) }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let delegate = DMGDownloadDelegate(continuation: continuation) { [weak self] written, expected in
@@ -680,10 +726,15 @@ public final class AppUpdateManager: ObservableObject {
         BACKUP_APP="${TARGET_APP}.wim-backup"
 
         i=0
-        while kill -0 "$OLD_PID" 2>/dev/null && [ $i -lt 100 ]; do
+        while kill -0 "$OLD_PID" 2>/dev/null && [ $i -lt 150 ]; do
           sleep 0.1
           i=$((i + 1))
         done
+
+        if kill -0 "$OLD_PID" 2>/dev/null; then
+          rm -rf "$WORK_ROOT"
+          exit 1
+        fi
 
         rm -rf "$BACKUP_APP"
         if [ -e "$TARGET_APP" ]; then
@@ -729,6 +780,22 @@ public final class AppUpdateManager: ObservableObject {
         _ launchPath: String,
         arguments: [String]
     ) throws -> (status: Int32, stdout: String, stderr: String) {
+        final class LockedDataBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var data = Data()
+            func set(_ value: Data) {
+                lock.lock()
+                data = value
+                lock.unlock()
+            }
+            func get() -> Data {
+                lock.lock()
+                let copy = data
+                lock.unlock()
+                return copy
+            }
+        }
+
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: launchPath)
         proc.arguments = arguments
@@ -737,10 +804,22 @@ public final class AppUpdateManager: ObservableObject {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
         try proc.run()
+
+        let errBox = LockedDataBox()
+        let errGroup = DispatchGroup()
+        errGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            errBox.set(errPipe.fileHandleForReading.readDataToEndOfFile())
+            errGroup.leave()
+        }
+
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        errGroup.wait()
         proc.waitUntilExit()
-        let outStr = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+
+        let outStr = String(data: outData, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+        let errStr = String(data: errBox.get(), encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return (proc.terminationStatus, outStr, errStr)
     }
