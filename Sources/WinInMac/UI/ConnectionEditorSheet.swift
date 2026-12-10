@@ -67,7 +67,7 @@ public struct ConnectionEditorSheet: View {
 
                 Section("桌面与交互") {
                     Toggle("启用双向剪贴板与文件拖放", isOn: $clipboardEnabled)
-                    Toggle("Mac 快捷键映射（⌘C/V/T/R/←/→、⌥←/→ 等）", isOn: $shortcutMappingEnabled)
+                    Toggle("Mac 快捷键映射（⌘C/V/T/F/←/→、⌥←/→ 等）", isOn: $shortcutMappingEnabled)
                     Toggle("Retina 高分屏自适应分辨率", isOn: $retinaEnabled)
                     Toggle("播放 Windows 声音到 Mac", isOn: $audioEnabled)
                 }

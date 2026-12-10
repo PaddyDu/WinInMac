@@ -311,4 +311,101 @@ final class ShortcutTranslatorTests: XCTestCase {
         ]))
         XCTAssertFalse(translator.pressedScancodes.contains(.lAlt))
     }
+
+    func testCommandDAndCommandRMapToWinCombosWhenMappingEnabled() {
+        let translator = ShortcutTranslator()
+
+        let showDesktop = translator.handleKeyDown(
+            keyCode: UInt16(kVK_ANSI_D),
+            modifiers: [.command],
+            shortcutMappingEnabled: true
+        )
+        XCTAssertEqual(showDesktop, .handled([
+            RDPKeyEvent(scancode: .lWin, isDown: true),
+            RDPKeyEvent(scancode: .keyD, isDown: true),
+            RDPKeyEvent(scancode: .keyD, isDown: false),
+            RDPKeyEvent(scancode: .lWin, isDown: false)
+        ]))
+        XCTAssertTrue(translator.pressedScancodes.isEmpty)
+        XCTAssertEqual(
+            translator.handleKeyUp(keyCode: UInt16(kVK_ANSI_D), modifiers: [.command]),
+            .ignored
+        )
+
+        let runDialog = translator.handleKeyDown(
+            keyCode: UInt16(kVK_ANSI_R),
+            modifiers: [.command],
+            shortcutMappingEnabled: true
+        )
+        XCTAssertEqual(runDialog, .handled([
+            RDPKeyEvent(scancode: .lWin, isDown: true),
+            RDPKeyEvent(scancode: .keyR, isDown: true),
+            RDPKeyEvent(scancode: .keyR, isDown: false),
+            RDPKeyEvent(scancode: .lWin, isDown: false)
+        ]))
+        XCTAssertTrue(translator.pressedScancodes.isEmpty)
+        XCTAssertEqual(
+            translator.handleKeyUp(keyCode: UInt16(kVK_ANSI_R), modifiers: [.command]),
+            .ignored
+        )
+
+        XCTAssertEqual(
+            translator.handleKeyDown(
+                keyCode: UInt16(kVK_ANSI_D),
+                modifiers: [.command],
+                shortcutMappingEnabled: false
+            ),
+            .ignored
+        )
+        XCTAssertEqual(
+            translator.handleKeyDown(
+                keyCode: UInt16(kVK_ANSI_R),
+                modifiers: [.command],
+                shortcutMappingEnabled: false
+            ),
+            .ignored
+        )
+    }
+
+    func testModifiedCommandDAndRDoNotTriggerWinCombos() {
+        for enabled in [true, false] {
+            let translator = ShortcutTranslator()
+            XCTAssertEqual(
+                translator.handleKeyDown(keyCode: UInt16(kVK_ANSI_D), modifiers: [.command, .shift], shortcutMappingEnabled: enabled),
+                .ignored
+            )
+            XCTAssertEqual(
+                translator.handleKeyDown(keyCode: UInt16(kVK_ANSI_R), modifiers: [.command, .shift], shortcutMappingEnabled: enabled),
+                .ignored
+            )
+            XCTAssertEqual(
+                translator.handleKeyDown(keyCode: UInt16(kVK_ANSI_D), modifiers: [.command, .control], shortcutMappingEnabled: enabled),
+                .ignored
+            )
+            XCTAssertEqual(
+                translator.handleKeyDown(keyCode: UInt16(kVK_ANSI_R), modifiers: [.command, .option], shortcutMappingEnabled: enabled),
+                .ignored
+            )
+        }
+    }
+
+    func testStaleHeldModifierReconcilesBeforeWinDAndWinR() {
+        let translator = ShortcutTranslator()
+        _ = translator.handleFlagsChanged(keyCode: UInt16(kVK_Shift), modifiers: [.shift])
+        XCTAssertTrue(translator.pressedScancodes.contains(.lShift))
+
+        let action = translator.handleKeyDown(
+            keyCode: UInt16(kVK_ANSI_D),
+            modifiers: [.command],
+            shortcutMappingEnabled: true
+        )
+        XCTAssertEqual(action, .handled([
+            RDPKeyEvent(scancode: .lShift, isDown: false),
+            RDPKeyEvent(scancode: .lWin, isDown: true),
+            RDPKeyEvent(scancode: .keyD, isDown: true),
+            RDPKeyEvent(scancode: .keyD, isDown: false),
+            RDPKeyEvent(scancode: .lWin, isDown: false)
+        ]))
+        XCTAssertFalse(translator.pressedScancodes.contains(.lShift))
+    }
 }

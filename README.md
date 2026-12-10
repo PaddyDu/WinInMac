@@ -61,7 +61,8 @@ When **Mac Shortcut Mapping** is enabled for a connection:
 | Category | macOS Input | Windows Action | Notes |
 |---|---|---|---|
 | **macOS Pass-Through** | `⌘Tab`, `⌘Q`, `⌘H`, `⌘M`, `⌘Space`, `⌘W`, `⌘,`, `⌘\``, `⌃⌘F`, `⌘⇧N` | Stays on macOS | `⌘W` closes the focused window |
-| **Editing & Productivity** | `⌘C`, `⌘V`, `⌘X`, `⌘A`, `⌘Z`, `⌘S`, `⌘F`, `⌘P`, `⌘T`, `⌘N`, `⌘R`, `⌘L`, `⌘K`, `⌘O`, `⌘B`, `⌘I`, `⌘U`, `⌘D` | `Ctrl+<Key>` | Works in apps & browsers |
+| **Windows System Combos** | `⌘D`, `⌘R` | `Win+D`, `Win+R` | Show Desktop, Run dialog |
+| **Editing & Productivity** | `⌘C`, `⌘V`, `⌘X`, `⌘A`, `⌘Z`, `⌘S`, `⌘F`, `⌘P`, `⌘T`, `⌘N`, `⌘L`, `⌘K`, `⌘O`, `⌘B`, `⌘I`, `⌘U` | `Ctrl+<Key>` | Works in apps & browsers |
 | **Shifted Combos** | `⌘⇧Z` | `Ctrl+Y` | Redo |
 | | `⌘⇧T`, `⌘⇧F`, `⌘⇧P`, `⌘⇧K` | `Ctrl+Shift+T/F/P/K` | Reopen tab / search / palette |
 | **Zoom & View** | `⌘+`, `⌘-`, `⌘0`, `⌘/` | `Ctrl+=`, `Ctrl+-`, `Ctrl+0`, `Ctrl+/` | Zoom & comment |

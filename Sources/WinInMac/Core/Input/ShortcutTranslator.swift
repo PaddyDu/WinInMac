@@ -298,6 +298,14 @@ public final class ShortcutTranslator {
             return synthesizeAltCombo(target: .rightArrow)
         }
 
+        // Cmd+D / Cmd+R -> Win+D (Show Desktop) / Win+R (Run dialog)
+        if Int(keyCode) == kVK_ANSI_D {
+            return synthesizeWinCombo(target: .keyD)
+        }
+        if Int(keyCode) == kVK_ANSI_R {
+            return synthesizeWinCombo(target: .keyR)
+        }
+
         let target: RDPScancode?
         switch Int(keyCode) {
         case kVK_ANSI_C: target = .keyC
@@ -310,14 +318,12 @@ public final class ShortcutTranslator {
         case kVK_ANSI_P: target = .keyP
         case kVK_ANSI_T: target = .keyT
         case kVK_ANSI_N: target = .keyN
-        case kVK_ANSI_R: target = .keyR
         case kVK_ANSI_L: target = .keyL
         case kVK_ANSI_K: target = .keyK
         case kVK_ANSI_O: target = .keyO
         case kVK_ANSI_B: target = .keyB
         case kVK_ANSI_I: target = .keyI
         case kVK_ANSI_U: target = .keyU
-        case kVK_ANSI_D: target = .keyD
         case kVK_ANSI_Slash: target = .slash
         case kVK_ANSI_Equal: target = .equal
         case kVK_ANSI_Minus: target = .minus
@@ -387,6 +393,20 @@ public final class ShortcutTranslator {
         events.append(RDPKeyEvent(scancode: target, isDown: false))
         if !altAlreadyDown {
             events.append(RDPKeyEvent(scancode: .lAlt, isDown: false))
+        }
+        return events
+    }
+
+    private func synthesizeWinCombo(target: RDPScancode) -> [RDPKeyEvent] {
+        let winAlreadyDown = pressedScancodes.contains(.lWin) || pressedScancodes.contains(.rWin)
+        var events: [RDPKeyEvent] = []
+        if !winAlreadyDown {
+            events.append(RDPKeyEvent(scancode: .lWin, isDown: true))
+        }
+        events.append(RDPKeyEvent(scancode: target, isDown: true))
+        events.append(RDPKeyEvent(scancode: target, isDown: false))
+        if !winAlreadyDown {
+            events.append(RDPKeyEvent(scancode: .lWin, isDown: false))
         }
         return events
     }
