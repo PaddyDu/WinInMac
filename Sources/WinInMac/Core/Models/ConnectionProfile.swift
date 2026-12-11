@@ -29,6 +29,13 @@ public struct ConnectionProfile: Codable, Identifiable, Equatable, Hashable, Sen
     public var savedWindowFrame: WindowFrameRect?
     public var lastConnectedAt: Date?
     public var savedRemoteApps: [RemoteAppDefinition]
+    public var sshEnabled: Bool
+    public var sshHost: String?
+    public var sshPort: Int
+    public var sshUsername: String?
+    public var sshIdentityFile: String?
+    public var sshCertificateFile: String?
+    public var allowHeadlessRDPFallback: Bool
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -45,6 +52,13 @@ public struct ConnectionProfile: Codable, Identifiable, Equatable, Hashable, Sen
         case savedWindowFrame
         case lastConnectedAt
         case savedRemoteApps
+        case sshEnabled
+        case sshHost
+        case sshPort
+        case sshUsername
+        case sshIdentityFile
+        case sshCertificateFile
+        case allowHeadlessRDPFallback
     }
 
     public init(
@@ -61,7 +75,14 @@ public struct ConnectionProfile: Codable, Identifiable, Equatable, Hashable, Sen
         sharedFolderPath: String? = nil,
         savedWindowFrame: WindowFrameRect? = nil,
         lastConnectedAt: Date? = nil,
-        savedRemoteApps: [RemoteAppDefinition] = []
+        savedRemoteApps: [RemoteAppDefinition] = [],
+        sshEnabled: Bool = true,
+        sshHost: String? = nil,
+        sshPort: Int = 22,
+        sshUsername: String? = nil,
+        sshIdentityFile: String? = nil,
+        sshCertificateFile: String? = nil,
+        allowHeadlessRDPFallback: Bool = true
     ) {
         self.id = id
         self.name = name
@@ -77,6 +98,13 @@ public struct ConnectionProfile: Codable, Identifiable, Equatable, Hashable, Sen
         self.savedWindowFrame = savedWindowFrame
         self.lastConnectedAt = lastConnectedAt
         self.savedRemoteApps = savedRemoteApps
+        self.sshEnabled = sshEnabled
+        self.sshHost = sshHost
+        self.sshPort = sshPort
+        self.sshUsername = sshUsername
+        self.sshIdentityFile = sshIdentityFile
+        self.sshCertificateFile = sshCertificateFile
+        self.allowHeadlessRDPFallback = allowHeadlessRDPFallback
     }
 
     public init(from decoder: Decoder) throws {
@@ -95,6 +123,13 @@ public struct ConnectionProfile: Codable, Identifiable, Equatable, Hashable, Sen
         savedWindowFrame = try c.decodeIfPresent(WindowFrameRect.self, forKey: .savedWindowFrame)
         lastConnectedAt = try c.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
         savedRemoteApps = try c.decodeIfPresent([RemoteAppDefinition].self, forKey: .savedRemoteApps) ?? []
+        sshEnabled = try c.decodeIfPresent(Bool.self, forKey: .sshEnabled) ?? true
+        sshHost = try c.decodeIfPresent(String.self, forKey: .sshHost)
+        sshPort = try c.decodeIfPresent(Int.self, forKey: .sshPort) ?? 22
+        sshUsername = try c.decodeIfPresent(String.self, forKey: .sshUsername)
+        sshIdentityFile = try c.decodeIfPresent(String.self, forKey: .sshIdentityFile)
+        sshCertificateFile = try c.decodeIfPresent(String.self, forKey: .sshCertificateFile)
+        allowHeadlessRDPFallback = try c.decodeIfPresent(Bool.self, forKey: .allowHeadlessRDPFallback) ?? true
     }
 
     public var sharedFolderDisplayName: String? {
@@ -128,6 +163,36 @@ public struct ConnectionProfile: Codable, Identifiable, Equatable, Hashable, Sen
             return (domain, user)
         }
         return ("", trimmed)
+    }
+
+    public var effectiveSSHHost: String {
+        if let sshHost = sshHost?.trimmingCharacters(in: .whitespacesAndNewlines), !sshHost.isEmpty {
+            return sshHost
+        }
+        return host.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public var effectiveSSHUsername: String {
+        if let sshUsername = sshUsername?.trimmingCharacters(in: .whitespacesAndNewlines), !sshUsername.isEmpty {
+            return sshUsername
+        }
+        return parsedDomainAndUser.user
+    }
+
+    public var effectiveSSHIdentityFile: String? {
+        guard let sshIdentityFile = sshIdentityFile?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sshIdentityFile.isEmpty else {
+            return nil
+        }
+        return (sshIdentityFile as NSString).expandingTildeInPath
+    }
+
+    public var effectiveSSHCertificateFile: String? {
+        guard let sshCertificateFile = sshCertificateFile?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sshCertificateFile.isEmpty else {
+            return nil
+        }
+        return (sshCertificateFile as NSString).expandingTildeInPath
     }
 
     public var isValid: Bool {

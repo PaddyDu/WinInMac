@@ -3,6 +3,18 @@ import SwiftUI
 
 @MainActor
 final class WinInMacAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let env = ProcessInfo.processInfo.environment
+        if env["XCTestConfigurationFilePath"] == nil && env["XCTestBundlePath"] == nil {
+            AIToolsManager.shared.applyIPCState()
+            AIToolsManager.shared.refreshStatus()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        LocalIPCServer.shared.stop()
+    }
+
     func applicationWillResignActive(_ notification: Notification) {
         SessionWindowManager.shared.handleApplicationWillResignActive()
     }
@@ -20,7 +32,6 @@ final class WinInMacAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-@main
 public struct WinInMacApp: App {
     @NSApplicationDelegateAdaptor(WinInMacAppDelegate.self) private var appDelegate
     @StateObject private var store = ConnectionStore()
@@ -39,14 +50,16 @@ public struct WinInMacApp: App {
         .defaultSize(width: 660, height: 470)
         .windowToolbarStyle(.unified)
         .commands {
-            WinInMacCommands(windowManager: windowManager)
+            WinInMacCommands(store: store, windowManager: windowManager)
         }
     }
 }
 
 private struct WinInMacCommands: Commands {
+    @ObservedObject var store: ConnectionStore
     @ObservedObject var windowManager: SessionWindowManager
     @ObservedObject private var updateManager = AppUpdateManager.shared
+    @ObservedObject private var aiManager = AIToolsManager.shared
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
@@ -73,6 +86,12 @@ private struct WinInMacCommands: Commands {
                 openWindow(id: "control-center")
                 windowManager.openControlCenter()
                 updateManager.requestManualCheckAndPresentSheet(forceRecheck: !hasKnownUpdate)
+            }
+
+            Button(aiManager.cliStatus.isInstalled ? "命令行工具设置…" : "安装命令行工具…") {
+                openWindow(id: "control-center")
+                windowManager.openControlCenter()
+                aiManager.openSheet()
             }
         }
 
@@ -170,5 +189,21 @@ private struct WinInMacCommands: Commands {
         }
 
         CommandGroup(replacing: .help) {}
+
+        CommandMenu("AI") {
+            Button("AI 接入设置…") {
+                openWindow(id: "control-center")
+                windowManager.openControlCenter()
+                aiManager.openSheet()
+            }
+
+            Button("复制 AI 提示词") {
+                aiManager.copyAgentPrompt(profiles: store.profiles)
+            }
+
+            Divider()
+
+            Toggle("允许 AI 控制当前会话", isOn: $aiManager.ipcEnabled)
+        }
     }
 }

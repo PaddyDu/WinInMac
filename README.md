@@ -52,6 +52,11 @@
 - Passwords default to **never saved**; opt-in storage uses the macOS Keychain (`KeychainStore`) and can be purged upon profile deletion.
 - Zero logging of passwords, credentials, or clipboard plaintext.
 
+### AI & Automation CLI / Local IPC Mode
+- **Menu-Bar Setup & One-Click AI Prompt**: Use the **AI → AI 接入设置…** menu (or Control Center toolbar button) to install/uninstall the `wininmac` CLI wrapper, add `~/.local/bin` to `~/.zshrc`, toggle local IPC, inspect the audit log, or copy a ready-to-paste AI Agent prompt directly via **AI → 复制 AI 提示词**.
+- **SSH-First + Headless RDP Fallback**: Run `wininmac exec <host> "<PowerShell>"` without opening a desktop window. SSH enforces key/certificate-only authentication (`PasswordAuthentication=no`) with configurable per-host SSH ports (default `22`), private keys, and OpenSSH certificates, plus `wininmac ssh-keygen`, `wininmac test`, and `wininmac ssh-setup --apply` (which hardens remote `sshd_config` against password logins). Falls back to headless RemoteApp (`RAIL` + `rdpdr`) when SSH is unavailable.
+- **Headless Screenshots & GUI Input**: Capture PNGs directly from the RDP framebuffer (`wininmac screenshot`, no Screen Recording permission required) and inject mouse/keyboard/Unicode input (`wininmac input ... --screenshot-after`), or attach to live GUI sessions over a mutually UID-authenticated local Unix socket. See [AI & CLI Guide](docs/AI-CLI-Guide.md).
+
 ---
 
 ## Shortcuts & Gestures
@@ -113,7 +118,7 @@ Download the latest `WinInMac-arm64.dmg` from [GitHub Releases](https://github.c
 brew install cmake ninja xcodegen
 ```
 
-2. Build the self-contained macOS 14.0+ OpenSSL & FreeRDP 3 dependencies, generate the Xcode project, and run all 73 unit tests (with warnings treated as errors):
+2. Build the self-contained macOS 14.0+ OpenSSL & FreeRDP 3 dependencies, generate the Xcode project, and run all 132 unit tests (with warnings treated as errors):
 
 ```bash
 bash scripts/build-deps.sh

@@ -225,6 +225,9 @@ bool wim_rdp_send_scancode(WIMRDPSession* session,
                            uint8_t scancode,
                            bool extended,
                            bool isDown);
+bool wim_rdp_send_unicode(WIMRDPSession* session,
+                          uint16_t unicodeCodeUnit,
+                          bool isDown);
 bool wim_rdp_send_mouse(WIMRDPSession* session, uint16_t flags, uint16_t x, uint16_t y);
 bool wim_rdp_send_extended_mouse(WIMRDPSession* session, uint16_t flags, uint16_t x, uint16_t y);
 bool wim_rdp_send_wheel(WIMRDPSession* session, uint16_t flags, uint16_t x, uint16_t y);

@@ -11,4 +11,5 @@ public enum AppLogger {
     public static let clipboard = Logger(subsystem: subsystem, category: "clipboard")
     public static let security = Logger(subsystem: subsystem, category: "security")
     public static let ui = Logger(subsystem: subsystem, category: "ui")
+    public static let cli = Logger(subsystem: subsystem, category: "cli")
 }

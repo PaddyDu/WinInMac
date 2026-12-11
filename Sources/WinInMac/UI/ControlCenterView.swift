@@ -5,6 +5,7 @@ public struct ControlCenterView: View {
     @ObservedObject var windowManager: SessionWindowManager
     @ObservedObject private var dockBridge = DockProxyHostBridge.shared
     @ObservedObject private var updateManager = AppUpdateManager.shared
+    @ObservedObject private var aiManager = AIToolsManager.shared
 
     @State private var searchText: String = ""
     @State private var activeSheet: ActiveSheet?
@@ -40,6 +41,7 @@ public struct ControlCenterView: View {
         case remoteAppLauncher(ConnectionProfile)
         case passwordPrompt(PasswordPromptTarget)
         case appUpdate
+        case aiTools
 
         var id: String {
             switch self {
@@ -53,6 +55,8 @@ public struct ControlCenterView: View {
                 return "pwd-\(target.id)"
             case .appUpdate:
                 return "app-update"
+            case .aiTools:
+                return "ai-tools"
             }
         }
     }
@@ -89,7 +93,14 @@ public struct ControlCenterView: View {
         .frame(minWidth: 560, minHeight: 420)
         .toolbar {
             navigationTitleToolbarItem
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    aiManager.openSheet()
+                } label: {
+                    Label("AI 接入", systemImage: "terminal")
+                }
+                .help("AI 接入与命令行设置")
+
                 Button {
                     presentSheet(.newConnection)
                 } label: {
@@ -178,6 +189,11 @@ public struct ControlCenterView: View {
             guard token != nil else { return }
             updateManager.presentUpdateSheetToken = nil
             presentSheet(.appUpdate)
+        }
+        .onChange(of: aiManager.presentSheetToken, initial: true) { _, token in
+            guard token != nil else { return }
+            aiManager.presentSheetToken = nil
+            presentSheet(.aiTools)
         }
         .onChange(of: dockBridge.pendingPasswordLaunch, initial: true) { _, request in
             guard let request else { return }
@@ -516,6 +532,8 @@ public struct ControlCenterView: View {
             )
         case .appUpdate:
             AppUpdateSheet(updateManager: updateManager)
+        case .aiTools:
+            AIToolsSheet(store: store, aiManager: aiManager)
         }
     }
 

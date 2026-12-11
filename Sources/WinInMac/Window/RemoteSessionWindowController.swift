@@ -969,6 +969,59 @@ public final class SessionWindowManager: ObservableObject {
         sessionStates[profileID]
     }
 
+    public func activeSessionController(for profileID: UUID) -> (controller: RDPSessionController, mode: ActiveSessionMode)? {
+        if let wc = activeControllers[profileID], !wc.isClosed {
+            return (wc.sessionController, .desktop)
+        }
+        if let rail = activeRailCoordinators[profileID] {
+            return (rail.sessionController, .remoteApp)
+        }
+        return nil
+    }
+
+    public func allActiveSessionSummaries() -> [IPCSessionSummary] {
+        var result: [IPCSessionSummary] = []
+        for (profileID, wc) in activeControllers where !wc.isClosed {
+            let sc = wc.sessionController
+            result.append(Self.makeSessionSummary(profileID: profileID, controller: sc, mode: "desktop"))
+        }
+        for (profileID, rail) in activeRailCoordinators where activeControllers[profileID] == nil {
+            let sc = rail.sessionController
+            result.append(Self.makeSessionSummary(profileID: profileID, controller: sc, mode: "remoteApp"))
+        }
+        return result.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    private static func makeSessionSummary(
+        profileID: UUID,
+        controller: RDPSessionController,
+        mode: String
+    ) -> IPCSessionSummary {
+        let stateLabel: String
+        switch controller.sessionState {
+        case .disconnected: stateLabel = "disconnected"
+        case .connecting: stateLabel = "connecting"
+        case .connected: stateLabel = "connected"
+        case .reconnecting(let attempt, let maxAttempts, _): stateLabel = "reconnecting(\(attempt)/\(maxAttempts))"
+        case .cannotRecover: stateLabel = "cannotRecover"
+        case .failed: stateLabel = "failed"
+        }
+        let hasShare = (controller.profile.sharedFolderPath?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty == false)
+        return IPCSessionSummary(
+            profileID: profileID.uuidString,
+            name: controller.profile.displayName,
+            host: controller.profile.hostDisplay,
+            mode: mode,
+            state: stateLabel,
+            remoteWidth: Int(controller.remoteSize.width),
+            remoteHeight: Int(controller.remoteSize.height),
+            railReady: controller.railReady,
+            hasSharedFolder: hasShare
+        )
+    }
+
     public func disconnect(for profileID: UUID) {
         activeControllers[profileID]?.forceCloseAndDisconnect()
         activeRailCoordinators[profileID]?.closeAll()

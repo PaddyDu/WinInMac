@@ -2663,6 +2663,21 @@ bool wim_rdp_send_scancode(WIMRDPSession* session,
     return ok;
 }
 
+bool wim_rdp_send_unicode(WIMRDPSession* session,
+                          uint16_t unicodeCodeUnit,
+                          bool isDown) {
+    if (!session) return false;
+    pthread_mutex_lock(&session->channelLock);
+    if (!atomic_load(&session->isConnected) || !session->rdpCtx || !session->rdpCtx->input) {
+        pthread_mutex_unlock(&session->channelLock);
+        return false;
+    }
+    UINT16 flags = isDown ? KBD_FLAGS_DOWN : KBD_FLAGS_RELEASE;
+    bool ok = freerdp_input_send_unicode_keyboard_event(session->rdpCtx->input, flags, unicodeCodeUnit) ? true : false;
+    pthread_mutex_unlock(&session->channelLock);
+    return ok;
+}
+
 bool wim_rdp_send_mouse(WIMRDPSession* session, uint16_t flags, uint16_t x, uint16_t y) {
     if (!session) return false;
     pthread_mutex_lock(&session->channelLock);

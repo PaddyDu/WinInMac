@@ -18,6 +18,16 @@ public struct ConnectionEditorSheet: View {
     @State private var retinaEnabled: Bool
     @State private var audioEnabled: Bool
     @State private var sharedFolderPath: String?
+    @State private var sshEnabled: Bool
+    @State private var sshHost: String
+    @State private var sshPortText: String
+    @State private var sshUsername: String
+    @State private var sshIdentityFile: String?
+    @State private var sshCertificateFile: String?
+    @State private var allowHeadlessRDPFallback: Bool
+    @State private var isSSHAdvancedExpanded: Bool = false
+    @State private var sshFeedbackMessage: String?
+    @State private var sshFeedbackIsError: Bool = false
     @State private var validationError: String?
     @FocusState private var initialFieldFocused: Bool
 
@@ -38,6 +48,13 @@ public struct ConnectionEditorSheet: View {
         _retinaEnabled = State(initialValue: existingProfile?.retinaEnabled ?? true)
         _audioEnabled = State(initialValue: existingProfile?.audioEnabled ?? true)
         _sharedFolderPath = State(initialValue: existingProfile?.sharedFolderPath)
+        _sshEnabled = State(initialValue: existingProfile?.sshEnabled ?? true)
+        _sshHost = State(initialValue: existingProfile?.sshHost ?? "")
+        _sshPortText = State(initialValue: String(existingProfile?.sshPort ?? 22))
+        _sshUsername = State(initialValue: existingProfile?.sshUsername ?? "")
+        _sshIdentityFile = State(initialValue: existingProfile?.sshIdentityFile)
+        _sshCertificateFile = State(initialValue: existingProfile?.sshCertificateFile)
+        _allowHeadlessRDPFallback = State(initialValue: existingProfile?.allowHeadlessRDPFallback ?? true)
     }
 
     public var body: some View {
@@ -106,6 +123,88 @@ public struct ConnectionEditorSheet: View {
                         .fixedSize()
                     }
                 }
+
+                Section("SSH 密钥管理（AI / CLI）") {
+                    Toggle("启用 SSH 密钥/证书连接（推荐，不干扰桌面）", isOn: $sshEnabled)
+                    if sshEnabled {
+                        TextField("SSH 端口", text: $sshPortText, prompt: Text("22"))
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(sshIdentitySummaryTitle)
+                                    .foregroundStyle(sshIdentityFile == nil ? .secondary : .primary)
+                                if let sshIdentityFile {
+                                    Text(sshIdentityFile)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+                            Spacer()
+                            Button(sshIdentityFile == nil ? "选择私钥…" : "更改") {
+                                pickSSHIdentityFile()
+                            }
+                            Button("生成密钥") {
+                                generateAndSelectSSHKey()
+                            }
+                            if sshIdentityFile != nil {
+                                Button("清除", role: .destructive) {
+                                    sshIdentityFile = nil
+                                }
+                            }
+                        }
+
+                        Text("SSH 连接强制使用公钥/证书认证，禁止密码登录。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        DisclosureGroup(isExpanded: $isSSHAdvancedExpanded) {
+                            TextField("SSH 用户名（可选）", text: $sshUsername, prompt: Text("默认复用 Windows 用户名"))
+                            TextField("SSH 主机覆盖（可选）", text: $sshHost, prompt: Text("默认复用 RDP 主机"))
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(sshCertificateSummaryTitle)
+                                        .foregroundStyle(sshCertificateFile == nil ? .secondary : .primary)
+                                    if let sshCertificateFile {
+                                        Text(sshCertificateFile)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
+                                Spacer()
+                                Button(sshCertificateFile == nil ? "选择证书…" : "更改") {
+                                    pickSSHCertificateFile()
+                                }
+                                if sshCertificateFile != nil {
+                                    Button("清除", role: .destructive) {
+                                        sshCertificateFile = nil
+                                    }
+                                }
+                            }
+                            HStack {
+                                Button("复制远端 OpenSSH 加固脚本（端口 \(resolvedSSHPortDisplay)）") {
+                                    copyHostSSHSetupScript()
+                                }
+                                Spacer()
+                            }
+                        } label: {
+                            Text("高级选项与远端加固脚本")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Toggle("SSH 不可用时允许无头 RDP RAIL 回退", isOn: $allowHeadlessRDPFallback)
+
+                    if let sshFeedbackMessage {
+                        Text(sshFeedbackMessage)
+                            .font(.caption)
+                            .foregroundStyle(sshFeedbackIsError ? .red : .green)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
             .formStyle(.grouped)
 
@@ -141,7 +240,10 @@ public struct ConnectionEditorSheet: View {
             }
             .padding(16)
         }
-        .frame(width: 480, height: (savePassword ? 670 : 630) + (validationError != nil ? 44 : 0))
+        .frame(
+            width: 500,
+            height: 700
+        )
         .onAppear {
             if existingProfile == nil {
                 DispatchQueue.main.async {
@@ -158,6 +260,28 @@ public struct ConnectionEditorSheet: View {
         return URL(fileURLWithPath: path).lastPathComponent
     }
 
+    private var resolvedSSHPortDisplay: String {
+        let trimmed = sshPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "22" : trimmed
+    }
+
+    private var sshIdentitySummaryTitle: String {
+        guard let path = sshIdentityFile?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else {
+            if let detected = SSHKeyManager.detectBestLocalKey() {
+                return "自动使用：\(URL(fileURLWithPath: detected.privateKeyPath).lastPathComponent)"
+            }
+            return "未选择私钥（请点击右侧选择或生成）"
+        }
+        return URL(fileURLWithPath: path).lastPathComponent
+    }
+
+    private var sshCertificateSummaryTitle: String {
+        guard let path = sshCertificateFile?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else {
+            return "OpenSSH 证书（可选，*-cert.pub）"
+        }
+        return URL(fileURLWithPath: path).lastPathComponent
+    }
+
     private func pickSharedFolder() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
@@ -167,6 +291,78 @@ public struct ConnectionEditorSheet: View {
         if panel.runModal() == .OK, let url = panel.url {
             sharedFolderPath = url.path
         }
+    }
+
+    private func pickSSHIdentityFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh", isDirectory: true)
+        panel.prompt = "选择私钥"
+        if panel.runModal() == .OK, let url = panel.url {
+            sshIdentityFile = url.path
+        }
+    }
+
+    private func pickSSHCertificateFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh", isDirectory: true)
+        panel.prompt = "选择 SSH 证书"
+        if panel.runModal() == .OK, let url = panel.url {
+            sshCertificateFile = url.path
+        }
+    }
+
+    private func generateAndSelectSSHKey() {
+        do {
+            let info = try SSHKeyManager.generateEd25519KeyPair()
+            sshIdentityFile = info.privateKeyPath
+            sshFeedbackIsError = false
+            sshFeedbackMessage = "已生成并选用 Ed25519 私钥：\(info.privateKeyPath)"
+        } catch {
+            sshFeedbackIsError = true
+            sshFeedbackMessage = error.localizedDescription
+        }
+    }
+
+    private func copyHostSSHSetupScript() {
+        let trimmedPort = sshPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let port = trimmedPort.isEmpty ? 22 : Int(trimmedPort), (1...65535).contains(port) else {
+            sshFeedbackIsError = true
+            sshFeedbackMessage = "请先填写有效的 SSH 端口（1-65535）。"
+            return
+        }
+        var keyInfo = SSHKeyManager.detectBestLocalKey(preferredPrivateKeyPath: sshIdentityFile)
+        if keyInfo == nil {
+            do {
+                keyInfo = try SSHKeyManager.generateEd25519KeyPair()
+                if sshIdentityFile == nil {
+                    sshIdentityFile = keyInfo?.privateKeyPath
+                }
+            } catch {
+                sshFeedbackIsError = true
+                sshFeedbackMessage = error.localizedDescription
+                return
+            }
+        }
+        guard let pubKey = keyInfo?.publicKeyContent else { return }
+        let script = SSHSetupScriptBuilder.buildSetupScript(
+            publicKey: pubKey,
+            port: port,
+            disablePasswordAuth: true,
+            setDefaultShellToPowerShell: true
+        )
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(script, forType: .string)
+        sshFeedbackIsError = false
+        sshFeedbackMessage = "已复制端口 \(port) 的 OpenSSH 加固脚本（仅密钥/证书登录）。"
     }
 
     private func save() {
@@ -190,11 +386,27 @@ public struct ConnectionEditorSheet: View {
             validationError = "端口需在 1 到 65535 之间。"
             return
         }
+        let parsedSSHPort: Int
+        if sshEnabled {
+            let trimmedSSHPort = sshPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawSSHPort = trimmedSSHPort.isEmpty ? 22 : Int(trimmedSSHPort)
+            guard let validSSHPort = rawSSHPort, (1...65535).contains(validSSHPort) else {
+                validationError = "SSH 端口需在 1 到 65535 之间。"
+                return
+            }
+            parsedSSHPort = validSSHPort
+        } else {
+            parsedSSHPort = existingProfile?.sshPort ?? 22
+        }
         guard !trimmedUser.isEmpty else {
             validationError = "请输入 Windows 用户名。"
             return
         }
         let cleanedShare = sharedFolderPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedSSHHost = sshHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedSSHUser = sshUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedSSHIdentity = sshIdentityFile?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedSSHCert = sshCertificateFile?.trimmingCharacters(in: .whitespacesAndNewlines)
         let draftProfile = ConnectionProfile(
             id: existingProfile?.id ?? UUID(),
             name: name.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -209,7 +421,14 @@ public struct ConnectionEditorSheet: View {
             sharedFolderPath: (cleanedShare?.isEmpty == false) ? cleanedShare : nil,
             savedWindowFrame: existingProfile?.savedWindowFrame,
             lastConnectedAt: existingProfile?.lastConnectedAt,
-            savedRemoteApps: existingProfile?.savedRemoteApps ?? []
+            savedRemoteApps: existingProfile?.savedRemoteApps ?? [],
+            sshEnabled: sshEnabled,
+            sshHost: cleanedSSHHost.isEmpty ? nil : cleanedSSHHost,
+            sshPort: parsedSSHPort,
+            sshUsername: cleanedSSHUser.isEmpty ? nil : cleanedSSHUser,
+            sshIdentityFile: (cleanedSSHIdentity?.isEmpty == false) ? cleanedSSHIdentity : nil,
+            sshCertificateFile: (cleanedSSHCert?.isEmpty == false) ? cleanedSSHCert : nil,
+            allowHeadlessRDPFallback: allowHeadlessRDPFallback
         )
         guard !draftProfile.parsedDomainAndUser.user.isEmpty else {
             validationError = "用户名不能为空（若含域名，请使用 域名\\用户名 格式）。"

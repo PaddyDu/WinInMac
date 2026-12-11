@@ -52,6 +52,11 @@
 - 默认不保存密码；启用后安全存入 macOS 钥匙串（`KeychainStore`），删除连接时支持同步清除。
 - 日志绝不记录密码、凭据或剪贴板明文。
 
+### 面向 AI 与自动化的 CLI / Local IPC 模式
+- **菜单栏一键安装与提示词导出**：在 **AI → AI 接入设置…** 菜单中可一键安装/卸载 `wininmac` 命令行入口、自动写入 `~/.zshrc` PATH、开关本机 IPC，或通过 **AI → 复制 AI 提示词** 直接复制带主机清单与安全护栏的 AI Agent 提示词。
+- **SSH 优先 + 无头 RDP 兜底**：通过 `wininmac exec <主机> "<PowerShell>"` 直接管理远端服务器——SSH 强制仅使用密钥/证书认证（禁止密码登录），每台主机可单独配置 SSH 端口（默认 `22`）、私钥与证书；支持 `wininmac ssh-keygen`、`wininmac test` 与 `wininmac ssh-setup --apply` 一键开启并加固远端 OpenSSH，端口不可用时按需回退无头 RemoteApp（RAIL + `rdpdr`）。
+- **无头截屏与 GUI 键鼠控制**：支持 `wininmac screenshot` 直接导出帧缓冲 PNG（无需开窗口、无需 macOS 录屏权限），以及 `wininmac input`（点击、拖拽、组合键、Unicode 文本、批量操作与 `--screenshot-after`）。详见 [AI 与 CLI 使用指南](docs/AI-CLI-Guide.md)。
+
 ---
 
 ## 快捷键与手势速查
@@ -113,7 +118,7 @@ Start-Process reg -Verb RunAs -ArgumentList 'add "HKLM\SOFTWARE\Microsoft\Window
 brew install cmake ninja xcodegen
 ```
 
-2. 编译兼容 macOS 14.0+ 的独立 OpenSSL 与 FreeRDP 3 依赖、生成 Xcode 工程并运行全部 73 项单元测试（将编译警告视为错误）：
+2. 编译兼容 macOS 14.0+ 的独立 OpenSSL 与 FreeRDP 3 依赖、生成 Xcode 工程并运行全部 132 项单元测试（将编译警告视为错误）：
 
 ```bash
 bash scripts/build-deps.sh

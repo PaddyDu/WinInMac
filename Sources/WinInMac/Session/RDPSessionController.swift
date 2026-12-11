@@ -305,6 +305,60 @@ private final class InputDispatcher: @unchecked Sendable {
         }
     }
 
+    func enqueueUnicode(codeUnit: UInt16, isDown: Bool) {
+        lock.lock()
+        guard acceptNewEvents, session != nil else {
+            lock.unlock()
+            return
+        }
+        let expectedSessionGen = sessionGeneration
+        lock.unlock()
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let activeSession = (self.sessionGeneration == expectedSessionGen) ? self.session : nil
+            self.lock.unlock()
+            if let activeSession {
+                _ = wim_rdp_send_unicode(activeSession, codeUnit, isDown)
+            }
+        }
+    }
+
+    func enqueueUnicodeText(_ text: String) {
+        guard !text.isEmpty else { return }
+        lock.lock()
+        guard acceptNewEvents, session != nil else {
+            lock.unlock()
+            return
+        }
+        let expectedSessionGen = sessionGeneration
+        lock.unlock()
+
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let activeSession = (self.sessionGeneration == expectedSessionGen) ? self.session : nil
+            self.lock.unlock()
+            guard let activeSession else { return }
+            for scalar in normalized.unicodeScalars {
+                if scalar == "\n" || scalar == "\r" {
+                    _ = wim_rdp_send_scancode(activeSession, 0x1C, false, true)
+                    _ = wim_rdp_send_scancode(activeSession, 0x1C, false, false)
+                } else if scalar == "\t" {
+                    _ = wim_rdp_send_scancode(activeSession, 0x0F, false, true)
+                    _ = wim_rdp_send_scancode(activeSession, 0x0F, false, false)
+                } else {
+                    for unit in String(scalar).utf16 {
+                        _ = wim_rdp_send_unicode(activeSession, unit, true)
+                        _ = wim_rdp_send_unicode(activeSession, unit, false)
+                    }
+                }
+            }
+        }
+    }
+
     func enqueueFocusIn(toggleFlags: UInt16) {
         lock.lock()
         guard acceptNewEvents, session != nil else {
@@ -949,6 +1003,33 @@ public final class RDPSessionController: ObservableObject {
     public func sendScancodeEvents(_ events: [RDPKeyEvent]) {
         guard rdpSession != nil, sessionState.isConnected else { return }
         inputDispatcher.enqueueScancodes(events)
+    }
+
+    public func sendUnicodeText(_ text: String) {
+        guard rdpSession != nil, sessionState.isConnected else { return }
+        inputDispatcher.enqueueUnicodeText(text)
+    }
+
+    public func capturePNGSnapshot(maxWidth: Int? = nil) -> EncodedPNGSnapshot? {
+        guard sessionState.isConnected, let session = rdpSession else { return nil }
+        var snapshot: (data: Data, width: Int, height: Int, stride: Int)?
+        withUnsafeMutablePointer(to: &snapshot) { boxPtr in
+            _ = wim_rdp_with_framebuffer(session, { rawCtx, pixels, w, h, stride in
+                guard let rawCtx, let pixels, w > 0, h > 0, stride >= w * 4 else { return }
+                let totalBytes = Int(h) * Int(stride)
+                let data = Data(bytes: pixels, count: totalBytes)
+                let ptr = rawCtx.assumingMemoryBound(to: (data: Data, width: Int, height: Int, stride: Int)?.self)
+                ptr.pointee = (data: data, width: Int(w), height: Int(h), stride: Int(stride))
+            }, boxPtr)
+        }
+        guard let captured = snapshot else { return nil }
+        return FramebufferImageEncoder.encodePNG(
+            fromBGRXData: captured.data,
+            width: captured.width,
+            height: captured.height,
+            stride: captured.stride,
+            maxWidth: maxWidth
+        )
     }
 
     public func sendMouse(flags: UInt16, x: UInt16, y: UInt16) {
@@ -2659,7 +2740,7 @@ public final class RDPSessionController: ObservableObject {
         onRailCursorUpdated?(state)
     }
 
-    private static func sanitizedDriveShareName(for path: String) -> String {
+    nonisolated public static func sanitizedDriveShareName(for path: String) -> String {
         let raw = URL(fileURLWithPath: path).lastPathComponent
         let asciiAllowed = raw.unicodeScalars.filter { scalar in
             (scalar.value >= 48 && scalar.value <= 57) ||
