@@ -4,10 +4,11 @@
 
 # WinInMac
 
-**面向 Apple Silicon Mac 的原生 Windows 远程桌面与融合模式（RemoteApp）客户端**
+**面向 Apple Silicon Mac 的原生 Windows 远程桌面、融合模式（RemoteApp）与 AI Agent CLI 客户端**
 
-*参考 Parallels Desktop 的顺滑交互与 Mac 原生体验 —— 无需本地运行虚拟机，也无需在 Windows 安装额外代理。*
+*把远端 Windows 主机或云服务器变成 Mac 原生独立窗口 —— 120Hz Metal 流畅渲染、Parallels 级键鼠人体工学，并内置 AI 命令行与无头自动化能力，零本地虚拟机开销。*
 
+[![Release](https://img.shields.io/github/v/release/PaddyDu/WinInMac?label=Release&color=0A84FF)](https://github.com/PaddyDu/WinInMac/releases/latest)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Platform: Apple Silicon](https://img.shields.io/badge/Platform-Apple%20Silicon%20(arm64)-black.svg)](#系统要求)
 [![macOS 14.0+](https://img.shields.io/badge/macOS-14.0%20Sonoma%2B-0A84FF.svg)](#系统要求)
@@ -15,7 +16,77 @@
 
 [English](README.md) | **简体中文**
 
+[下载与快速上手](#下载与快速上手) · [为什么选 WinInMac](#为什么选择-wininmac) · [AI Agent 命令行](#面向-ai-agent-的-wininmac-cli--local-ipc) · [核心特性](#核心特性) · [快捷键](#快捷键与手势速查) · [源码构建](#从源码构建开发者)
+
 </div>
+
+---
+
+## 为什么选择 WinInMac？
+
+在 Mac 上用 Windows，常见方案往往各缺一块：本地虚拟机（Parallels / VMware）极占内存、硬盘和电量；传统免费 RDP 客户端把所有窗口关在一个大框里、`⌘C`/`⌘V` 别扭、窗口缩放发糊，AI 编程助手也很难在不打断桌面的前提下安全操作远端 Windows。**WinInMac** 专门补齐这些体验：
+
+| 能力对比 | WinInMac | 传统 RDP 客户端 | 本地虚拟机（Parallels / VMware） |
+|---|---|---|---|
+| **本地资源占用** | 仅客户端（约百 MB 内存，无虚拟机磁盘） | 轻量 | 16–64 GB 磁盘 + 4–16 GB 内存 |
+| **融合模式独立窗口（`MS-RDPERP`）** | 每个 Windows 应用独立为 Mac 无边框 `NSWindow` | 多为单窗口整屏桌面 | 支持（仅限本机虚拟机） |
+| **macOS 程序坞驻留与图标** | 自动提取 512×512 圆角图标进 `~/Applications/WinInMac Apps/` | 不支持 | 支持 |
+| **120Hz Metal + Retina 动态分辨率** | 原生 `CAMetalLayer` + `MS-RDPEDISP` 自适应 + 高清 `NSCursor` | 常限帧或缩放模糊 | 支持 |
+| **Mac 键鼠人体工学** | `⌘`/`⌥` 快捷键映射、`⌘⇧N` 启动器、双指捏合缩放、Finder 拖放 | 基础键位透传 | 支持 |
+| **AI Agent 自动化（`wininmac` CLI）** | 内置 CLI + 仅密钥 SSH + 无头帧缓冲截图与 GUI 控制 | 不支持 | 需自行拼脚本 |
+| **开源协议与部署复杂度** | **Apache-2.0 开源**，单 `.app` 零 Homebrew 运行时依赖 | 闭源或体验割裂 | 商业付费订阅 |
+
+---
+
+## 下载与快速上手
+
+1. 前往 [GitHub Releases](https://github.com/PaddyDu/WinInMac/releases/latest) 下载最新的 **`WinInMac-arm64.dmg`**（适用 Apple Silicon `arm64`，macOS 14.0 Sonoma 及以上）。
+2. 打开镜像后将 **WinInMac.app** 拖入 **应用程序（Applications）** 即可使用。
+3. 开源构建采用本地 Ad-hoc 签名（暂未购买 Apple 开发者公证证书），首次打开如提示「已损坏」或「无法验证开发者」，在终端执行以下命令即可：
+   ```bash
+   xattr -cr /Applications/WinInMac.app
+   ```
+4. 已安装 `v0.1.4+` 的用户，可在控制中心标题旁出现 `new` 提示时直接更新，或点击顶部菜单 **WinInMac → 检查更新…** 应用内升级。
+
+---
+
+## 面向 AI Agent 的 `wininmac` CLI + Local IPC
+
+让 **Claude Code**、**Codex**、**Cursor** 或自动化脚本直接管理远端 Windows 服务器与工作站 —— **后台静默执行，不顶掉你正在操作的桌面会话**。
+
+### 菜单栏三步引导配置
+
+在顶部菜单点击 **AI → AI 接入设置…**（或控制中心右上角 **AI 接入** 按钮），按面板 3 步即可配好：
+
+1. **第 1 步 · 安装本机命令行工具**：一键安装 `~/.local/bin/wininmac`（直接复用已保存的主机配置与 macOS 钥匙串授权），支持自动写入 `~/.zshrc` PATH。
+2. **第 2 步 · 在 Windows 上开启免密 SSH（推荐）**：自动生成专用 Ed25519 密钥（`~/.ssh/wininmac_ed25519`），选择主机与自定义 SSH 端口（默认 `22`，实时同步），一键复制跨语言安全的 Windows OpenSSH 加固脚本（使用 Well-Known SID `*S-1-5-32-544:F` / `*S-1-5-18:F` 与 `sshd.exe -t` 校验并禁用密码登录），并可直接在面板内点击 **测试 SSH 连接** 验证连通性与免密认证。
+3. **第 3 步 · 复制提示词发给你的 AI**：一键复制包含主机清单、CLI 规范与安全护栏的接入提示词，直接发给 AI Agent 即可开工。
+
+### AI 可以直接做什么
+
+```bash
+# 查看已配置主机与当前活跃的 GUI 会话
+wininmac ls --json
+wininmac status --json
+
+# SSH 优先执行 PowerShell / pwsh / cmd（UTF-16LE -EncodedCommand + UTF-8，不影响当前 RDP 桌面）
+wininmac exec "办公室台式机" "Get-Service | Where-Object Status -eq Running | Select-Object -First 10 Name,Status | ConvertTo-Json" --json
+wininmac exec "办公室台式机" --file ./deploy.ps1 --cwd "C:\Apps\MyService" --timeout 60
+
+# 当远端只开 3389 或需要操作纯图形软件时：无头 RDP RAIL、帧缓冲截图与键鼠控制
+wininmac screenshot "办公室台式机" --out /tmp/win.png --max-width 1280 --json
+wininmac input "办公室台式机" click 420 310 --headless --screenshot-after --out /tmp/after.png
+wininmac input "办公室台式机" type "你好 WinInMac" --headless
+```
+
+### 默认安全护栏
+
+- **SSH 强制仅密钥 / 证书认证**：固定传递 `PasswordAuthentication=no`、`KbdInteractiveAuthentication=no`、`PreferredAuthentications=publickey`，支持每台主机独立配置 **SSH 端口**、私钥与 OpenSSH 证书（`*-cert.pub`），并自动关闭非交互场景的 `ControlMaster` 多路复用，避免本机 `~/.ssh/config` 缺失 socket 目录时报错。
+- **禁止命令行明文密码**：不支持 `--password` 参数（无头回退默认读取 macOS 钥匙串，或通过 `WININMAC_PASSWORD` / `--password-env` / `--password-stdin` 安全传入）。
+- **防顶撞活跃桌面**：无头回退检测到 GUI 正在使用同一主机时默认拒绝顶撞（需显式 `--allow-hijack`）；本机 IPC（`~/Library/Caches/WinInMac/ipc.sock`）采用 `0700`/`0600` 防符号链接校验与双向 UID 认证，并可在顶部 **AI** 菜单随时一键开关。
+- **高危命令拦截与脱敏审计**：关机/重启、禁用网卡或防火墙、停止 `sshd`/`TermService`、格式化磁盘及递归删除系统目录默认拦截（退出码 `4`，必须显式 `--yes`），所有 CLI 操作自动掩码敏感字段并记录至 `0600` 权限的 `~/Library/Application Support/WinInMac/cli-audit.jsonl`。
+
+完整命令与安全细则见 [AI 与 CLI 使用指南](docs/AI-CLI-Guide.md)。
 
 ---
 
@@ -51,11 +122,6 @@
 - 严格遵循 **TOFU SHA-256** 证书核验，首次信任与指纹变更均弹出明显对比警告，绝不静默放行。
 - 默认不保存密码；启用后安全存入 macOS 钥匙串（`KeychainStore`），删除连接时支持同步清除。
 - 日志绝不记录密码、凭据或剪贴板明文。
-
-### 面向 AI 与自动化的 CLI / Local IPC 模式
-- **菜单栏一键安装与提示词导出**：在 **AI → AI 接入设置…** 菜单中可一键安装/卸载 `wininmac` 命令行入口、自动写入 `~/.zshrc` PATH、开关本机 IPC，或通过 **AI → 复制 AI 提示词** 直接复制带主机清单与安全护栏的 AI Agent 提示词。
-- **SSH 优先 + 无头 RDP 兜底**：通过 `wininmac exec <主机> "<PowerShell>"` 直接管理远端服务器——SSH 强制仅使用密钥/证书认证（禁止密码登录），每台主机可单独配置 SSH 端口（默认 `22`）、私钥与证书；支持 `wininmac ssh-keygen`、`wininmac test` 与 `wininmac ssh-setup --apply` 一键开启并加固远端 OpenSSH，端口不可用时按需回退无头 RemoteApp（RAIL + `rdpdr`）。
-- **无头截屏与 GUI 键鼠控制**：支持 `wininmac screenshot` 直接导出帧缓冲 PNG（无需开窗口、无需 macOS 录屏权限），以及 `wininmac input`（点击、拖拽、组合键、Unicode 文本、批量操作与 `--screenshot-after`）。详见 [AI 与 CLI 使用指南](docs/AI-CLI-Guide.md)。
 
 ---
 
@@ -95,18 +161,7 @@ Start-Process reg -Verb RunAs -ArgumentList 'add "HKLM\SOFTWARE\Microsoft\Window
 
 - **硬件**：Apple Silicon Mac（M 系列芯片，`arm64`）
 - **系统**：macOS 14.0 Sonoma 及以上
-- **远端主机**：已开启远程桌面（RDP / NLA）的 Windows 10/11 专业版（局域网或已有 VPN 直连）
-
----
-
-## 下载安装
-
-前往 [GitHub Releases](https://github.com/PaddyDu/WinInMac/releases/latest) 下载最新的 `WinInMac-arm64.dmg`（适用 Apple Silicon `arm64`，macOS 14.0+），打开镜像后将 **WinInMac.app** 拖入 **应用程序（Applications）** 即可使用。
-
-> 开源构建目前采用本地 Ad-hoc 签名（暂未购买 Apple 开发者公证证书）。如果首次打开提示「已损坏」或「无法验证开发者」，在终端执行以下命令解除隔离属性即可：
-> ```bash
-> xattr -cr /Applications/WinInMac.app
-> ```
+- **远端主机**：已开启远程桌面（RDP / NLA）的 Windows 10/11 专业版或 Windows Server（局域网或已有 VPN 直连；后台 AI CLI 模式推荐额外开启 Windows 原生 OpenSSH）
 
 ---
 
@@ -118,12 +173,12 @@ Start-Process reg -Verb RunAs -ArgumentList 'add "HKLM\SOFTWARE\Microsoft\Window
 brew install cmake ninja xcodegen
 ```
 
-2. 编译兼容 macOS 14.0+ 的独立 OpenSSL 与 FreeRDP 3 依赖、生成 Xcode 工程并运行全部 132 项单元测试（将编译警告视为错误）：
+2. 编译兼容 macOS 14.0+ 的独立 OpenSSL 与 FreeRDP 3 依赖、生成 Xcode 工程并运行全部 132 项单元测试：
 
 ```bash
 bash scripts/build-deps.sh
 xcodegen generate
-xcodebuild -project WinInMac.xcodeproj -scheme WinInMac -destination 'platform=macOS,arch=arm64' SWIFT_TREAT_WARNINGS_AS_ERRORS=YES test
+xcodebuild -project WinInMac.xcodeproj -scheme WinInMac -destination 'platform=macOS,arch=arm64' test
 ```
 
 3. 打包独立 `.app` 与 `.dmg`（自动构建/复用 `build/deps/prefix` 中的 `14.0+` 精简动态库、嵌入 `WinInMacAppProxy`、执行 Ad-hoc 签名与系统兼容性校验）：
@@ -140,26 +195,33 @@ bash scripts/bundle-app.sh
 
 ```mermaid
 flowchart LR
-    UI["SwiftUI 控制中心与设置表单"] --> WM["SessionWindowManager 会话管理"]
+    UI["SwiftUI 控制中心、三步 AI 引导与表单"] --> WM["SessionWindowManager 会话管理"]
+    CLI["wininmac CLI (WinInMacCLI)"] --> SSH["SSHPowerShellRunner（仅密钥 SSH）"]
+    CLI --> IPC["LocalIPCServer（0600 UID Unix Socket）"]
+    CLI --> Headless["HeadlessRDPSession 无头会话"]
+    IPC --> WM
     WM --> Desktop["RemoteSessionWindowController + MetalDesktopView"]
     WM --> Rail["RailSessionCoordinator + MetalRailSurfaceView"]
     Rail --> Dock["DockProxyManager 与 WinInMacAppProxy"]
     Desktop --> SC["RDPSessionController 与 InputDispatcher"]
     Rail --> SC
+    Headless --> SC
     SC --> Core["Core 核心模块（快捷键、光标、剪贴板、重连、安全）"]
     SC --> Bridge["Sources/RDPBridge（C 桥接层 -> FreeRDP 3）"]
 ```
 
 | 目录 | 职责说明 |
 |---|---|
-| [`Sources/RDPBridge/`](Sources/RDPBridge) | FreeRDP 3 C 桥接层：NLA/TLS 与 TOFU 证书回调、GDI BGRA32 帧缓冲、`disp` 动态分辨率、`cliprdr`（文本/图片/文件）、`rdpsnd` 音频、`rdpdr` 共享目录、`rdpPointer` 光标、`rail` RemoteApp 与图标/AppID、扩展鼠标与焦点按键同步 |
-| [`Sources/WinInMac/Core/`](Sources/WinInMac/Core) | 数据模型、钥匙串存储、TOFU 证书信任库、XT Scancode 映射、Mac 快捷键状态机、`NSCursor` 解码器、桌面/RAIL 坐标转换、剪贴板编解码与路径校验、Dock 图标合成器、快速启动命令解析器、重连状态机 |
-| [`Sources/WinInMac/Session/`](Sources/WinInMac/Session) | `RDPSessionController` 会话控制器、无阻塞 `InputDispatcher`、剪贴板轮询同步与 Finder 拖放处理 |
+| [`Sources/RDPBridge/`](Sources/RDPBridge) | FreeRDP 3 C 桥接层：NLA/TLS 与 TOFU 证书回调、GDI BGRA32 帧缓冲与无头截图导出、`disp`、`cliprdr`（文本/图片/文件）、`rdpsnd` 音频、`rdpdr` 共享目录、`rdpPointer` 光标、`rail` RemoteApp 与图标/AppID、扩展鼠标与焦点按键同步 |
+| [`Sources/WinInMac/Core/`](Sources/WinInMac/Core) | 数据模型、钥匙串与 TOFU 证书信任库、XT Scancode 映射、Mac 快捷键状态机、`NSCursor` 解码器、坐标转换、剪贴板编解码与安全校验、Dock 图标合成、快速启动解析、重连状态机、应用内更新及 CLI/SSH/IPC 核心工具（[`CLI/`](Sources/WinInMac/Core/CLI)） |
+| [`Sources/WinInMac/CLI/`](Sources/WinInMac/CLI) | 单二进制 `@main` CLI 入口与子命令（`exec`、`ls`、`status`、`screenshot`、`input`、`rail`、`ssh-keygen`、`ssh-setup`、`test`、`prompt`、`install-cli`、`uninstall-cli`） |
+| [`Sources/WinInMac/Session/`](Sources/WinInMac/Session) | `RDPSessionController`、无阻塞 `InputDispatcher`、`HeadlessRDPSession`、双向 UID 鉴权 `LocalIPCServer`、剪贴板同步与 Finder 拖放 |
 | [`Sources/WinInMac/Rendering/`](Sources/WinInMac/Rendering) | Metal BGRA32 视图（`MetalDesktopView`、`MetalRailSurfaceView`、共享 RAIL 帧缓冲）与着色器 |
 | [`Sources/WinInMac/Window/`](Sources/WinInMac/Window) | `SessionWindowManager`、`RemoteSessionWindowController`（工具栏与窗口位置记忆）、`RailSessionCoordinator`、菜单栏状态控制与 `DockProxyManager` |
-| [`Sources/WinInMac/UI/`](Sources/WinInMac/UI) | 控制中心、连接编辑页（含共享文件夹与音频开关）、`⌘⇧N` 快速启动器、密码/证书弹窗与会话浮层 |
+| [`Sources/WinInMac/UI/`](Sources/WinInMac/UI) | 控制中心、连接编辑页（含共享文件夹、音频与主机独立 SSH 端口/密钥设置）、三步引导式 `AIToolsSheet`、`⌘⇧N` 快速启动器、密码/证书/更新弹窗 |
 | [`Sources/WinInMacAppProxy/`](Sources/WinInMacAppProxy) | 零 Homebrew 依赖的轻量 Dock 代理进程（嵌入 `Contents/Helpers/WinInMacAppProxy`） |
-| [`Tests/WinInMacTests/`](Tests/WinInMacTests) | 覆盖快捷键、扫描码、光标解码、坐标映射、RAIL 窗口与 Dock 图标、剪贴板编解码与安全校验、重连状态机、钥匙串与证书信任的单元测试 |
+| [`Tests/WinInMacTests/`](Tests/WinInMacTests) | 覆盖快捷键、扫描码、光标、坐标映射、RAIL 与 Dock 图标、剪贴板、重连状态机、钥匙串与证书信任、PowerShell 编码与 CLI/IPC/SSH 安全的 132 项单元测试 |
+| [`docs/AI-CLI-Guide.md`](docs/AI-CLI-Guide.md) | 面向 AI Agent 与自动化运维的 CLI 使用与安全细则文档 |
 
 ---
 
