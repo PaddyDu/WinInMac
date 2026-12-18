@@ -240,6 +240,47 @@ final class DesktopWindowActivationTests: XCTestCase {
         XCTAssertFalse(sanitized.contains(.fullScreenAllowsTiling))
     }
 
+    func testFullScreenPresentationOptionsAutoHidesToolbarAndMenuBar() {
+        let defaultProposed: NSApplication.PresentationOptions = [.fullScreen, .autoHideDock, .autoHideMenuBar]
+        let defaultResolved = DesktopActivationPolicy.fullScreenPresentationOptions(proposed: defaultProposed)
+        XCTAssertTrue(defaultResolved.contains(.fullScreen))
+        XCTAssertTrue(defaultResolved.contains(.autoHideDock))
+        XCTAssertTrue(defaultResolved.contains(.autoHideMenuBar))
+        XCTAssertTrue(defaultResolved.contains(.autoHideToolbar))
+        XCTAssertFalse(defaultResolved.contains(.hideDock))
+        XCTAssertFalse(defaultResolved.contains(.hideMenuBar))
+
+        let conflictingProposed: NSApplication.PresentationOptions = [.fullScreen, .hideDock, .hideMenuBar]
+        let conflictingResolved = DesktopActivationPolicy.fullScreenPresentationOptions(proposed: conflictingProposed)
+        XCTAssertTrue(conflictingResolved.contains(.fullScreen))
+        XCTAssertTrue(conflictingResolved.contains(.autoHideDock))
+        XCTAssertTrue(conflictingResolved.contains(.autoHideMenuBar))
+        XCTAssertTrue(conflictingResolved.contains(.autoHideToolbar))
+        XCTAssertFalse(conflictingResolved.contains(.hideDock))
+        XCTAssertFalse(conflictingResolved.contains(.hideMenuBar))
+    }
+
+    @MainActor
+    func testDesktopWindowDelegateReturnsAutoHideFullScreenOptions() throws {
+        let manager = SessionWindowManager()
+        let profile = ConnectionProfile(name: "全屏测试", host: "10.0.0.30", username: "Admin")
+        let controller = manager.createAndRegisterDesktopControllerForTesting(profile: profile)
+        defer {
+            manager.disconnect(for: profile.id)
+        }
+        let window = try XCTUnwrap(controller.window)
+        let resolved = controller.window(
+            window,
+            willUseFullScreenPresentationOptions: [.fullScreen, .autoHideDock, .autoHideMenuBar]
+        )
+        XCTAssertTrue(resolved.contains(.fullScreen))
+        XCTAssertTrue(resolved.contains(.autoHideDock))
+        XCTAssertTrue(resolved.contains(.autoHideMenuBar))
+        XCTAssertTrue(resolved.contains(.autoHideToolbar))
+        XCTAssertFalse(resolved.contains(.hideDock))
+        XCTAssertFalse(resolved.contains(.hideMenuBar))
+    }
+
     @MainActor
     func testAppDelegateDoesNotTerminateAfterLastWindowClosed() {
         let delegate = WinInMacAppDelegate()

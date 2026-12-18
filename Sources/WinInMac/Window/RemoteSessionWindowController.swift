@@ -40,6 +40,15 @@ public enum DesktopActivationPolicy {
         next.insert(.fullScreenNone)
         return next
     }
+
+    public static func fullScreenPresentationOptions(
+        proposed: NSApplication.PresentationOptions
+    ) -> NSApplication.PresentationOptions {
+        var next = proposed
+        next.remove([.hideDock, .hideMenuBar])
+        next.insert([.fullScreen, .autoHideDock, .autoHideMenuBar, .autoHideToolbar])
+        return next
+    }
 }
 
 public enum DesktopDisplayPolicy {
@@ -1678,6 +1687,13 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
 
     public func windowDidMove(_ notification: Notification) {
         scheduleWindowFramePersistence()
+    }
+
+    public func window(
+        _ window: NSWindow,
+        willUseFullScreenPresentationOptions proposedOptions: NSApplication.PresentationOptions
+    ) -> NSApplication.PresentationOptions {
+        DesktopActivationPolicy.fullScreenPresentationOptions(proposed: proposedOptions)
     }
 
     public func windowWillEnterFullScreen(_ notification: Notification) {
