@@ -86,6 +86,32 @@ typedef struct {
     bool isDirectory;
 } WIMLocalClipboardFile;
 
+typedef enum {
+    WIM_CLIP_EVENT_CHANNEL_CONNECTED = 1,
+    WIM_CLIP_EVENT_CHANNEL_DISCONNECTED = 2,
+    WIM_CLIP_EVENT_SERVER_CAPS = 3,
+    WIM_CLIP_EVENT_MONITOR_READY = 4,
+    WIM_CLIP_EVENT_CLIENT_FORMAT_LIST_SENT = 5,
+    WIM_CLIP_EVENT_SERVER_FORMAT_LIST_RESPONSE = 6,
+    WIM_CLIP_EVENT_SERVER_FORMAT_LIST_RECEIVED = 7,
+    WIM_CLIP_EVENT_CLIENT_FORMAT_DATA_REQUEST_SENT = 8,
+    WIM_CLIP_EVENT_SERVER_FORMAT_DATA_RESPONSE = 9,
+    WIM_CLIP_EVENT_SERVER_FORMAT_DATA_REQUEST = 10,
+    WIM_CLIP_EVENT_REINIT_SENT = 11
+} WIMClipboardEventKind;
+
+typedef struct {
+    WIMClipboardEventKind kind;
+    uint32_t seq;
+    uint32_t flags;
+    uint32_t formatId;
+    uint32_t formatCount;
+    uint32_t encoding;
+    uint32_t rc;
+    uint32_t byteLength;
+    bool ok;
+} WIMClipboardEvent;
+
 typedef struct {
     void* userData;
     void (*onConnected)(void* userData, uint32_t width, uint32_t height);
@@ -161,6 +187,7 @@ typedef struct {
                          uint32_t hotY);
     void (*onPointerSetNull)(void* userData);
     void (*onPointerSetDefault)(void* userData);
+    void (*onClipboardEvent)(void* userData, const WIMClipboardEvent* event);
 } WIMRDPCallbacks;
 
 typedef void (*WIMFramebufferReader)(void* ctx,
@@ -195,6 +222,7 @@ bool wim_rdp_send_monitor_layout(WIMRDPSession* session,
                                  uint32_t* outSentScaleFactor);
 
 void wim_rdp_set_clipboard_enabled(WIMRDPSession* session, bool enabled);
+bool wim_rdp_clipboard_reinitialize(WIMRDPSession* session);
 bool wim_rdp_clipboard_announce_utf16(WIMRDPSession* session,
                                       const uint8_t* utf16Data,
                                       size_t byteLength);

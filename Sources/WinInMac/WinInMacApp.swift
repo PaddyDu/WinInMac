@@ -186,6 +186,11 @@ private struct WinInMacCommands: Commands {
                 focused?.toggleClipboard()
             }
             .disabled(focused == nil)
+
+            Button("重新同步剪贴板") {
+                focused?.reinitializeClipboardChannel()
+            }
+            .disabled(!(isFocusedConnected && focused?.profile.clipboardEnabled == true))
         }
 
         CommandGroup(replacing: .help) {}

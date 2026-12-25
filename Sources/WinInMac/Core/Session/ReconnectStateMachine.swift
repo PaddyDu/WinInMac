@@ -53,12 +53,24 @@ public final class ReconnectStateMachine {
 
     public init() {}
 
+    public static func isDisconnectedByOtherConnection(
+        errorCode: UInt32,
+        errorName: String
+    ) -> Bool {
+        // FREERDP_ERROR_DISCONNECTED_BY_OTHER_CONNECTION = MAKE_FREERDP_ERROR(ERRINFO, 0x00000005) = 0x00010005
+        if errorCode == 0x00010005 {
+            return true
+        }
+        return errorName.localizedCaseInsensitiveContains("DISCONNECTED_BY_OTHER_CONNECTION")
+    }
+
     public static func shouldClearReconnectCookie(
         isRemoteLogoff: Bool,
         isIdleTimeout: Bool,
-        failedWithReconnectCookie: Bool
+        failedWithReconnectCookie: Bool,
+        isDisconnectedByOtherConnection: Bool = false
     ) -> Bool {
-        isRemoteLogoff || isIdleTimeout || failedWithReconnectCookie
+        isRemoteLogoff || isIdleTimeout || failedWithReconnectCookie || isDisconnectedByOtherConnection
     }
 
     public static func shouldTreatAsAuthFailure(
@@ -204,6 +216,17 @@ public final class ReconnectStateMachine {
     public func didDisconnectByIdleTimeout() -> ReconnectAction {
         currentAttempt = 0
         state = .disconnected
+        return .cancelPendingWork
+    }
+
+    @discardableResult
+    public func didDisconnectByOtherConnection() -> ReconnectAction {
+        currentAttempt = 0
+        preReconnectSessionId = nil
+        awaitingReconnectSessionIdVerification = false
+        state = .cannotRecover(
+            reason: "当前会话已被另一连接接管（例如其他网络配置或设备），已停止自动重连以避免会话冲突。"
+        )
         return .cancelPendingWork
     }
 

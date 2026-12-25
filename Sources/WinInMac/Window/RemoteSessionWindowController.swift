@@ -170,6 +170,9 @@ public final class SessionWindowManager: ObservableObject {
     @Published public private(set) var sessionStates: [UUID: SessionState] = [:]
     @Published public private(set) var thumbnailRevision: Int = 0
     @Published public private(set) var focusedProfileID: UUID?
+    private var lastActiveClipboardProfileID: UUID?
+    private var lastRemoteClipboardWriteChangeCount: Int?
+    private var lastRemoteClipboardWriteProfileID: UUID?
     private var stateCancellables: [UUID: AnyCancellable] = [:]
     private var changeCancellables: [UUID: AnyCancellable] = [:]
 
@@ -659,6 +662,9 @@ public final class SessionWindowManager: ObservableObject {
     }
 
     public func setFocused(profileID: UUID?) {
+        if let profileID {
+            lastActiveClipboardProfileID = profileID
+        }
         guard focusedProfileID != profileID else { return }
         focusedProfileID = profileID
     }
@@ -667,6 +673,48 @@ public final class SessionWindowManager: ObservableObject {
         if focusedProfileID == profileID {
             focusedProfileID = nil
         }
+    }
+
+    public func connectedClipboardProfileIDs() -> Set<UUID> {
+        var ids = Set<UUID>()
+        for (id, wc) in activeControllers where !wc.isClosed {
+            if wc.sessionController.sessionState.isConnected && wc.sessionController.profile.clipboardEnabled {
+                ids.insert(id)
+            }
+        }
+        for (id, rail) in activeRailCoordinators {
+            if rail.sessionController.sessionState.isConnected && rail.sessionController.profile.clipboardEnabled {
+                ids.insert(id)
+            }
+        }
+        return ids
+    }
+
+    public func isDesignatedClipboardOwner(for profileID: UUID) -> Bool {
+        let connected = connectedClipboardProfileIDs()
+        // Standalone controllers not registered in SessionWindowManager stay allowed.
+        guard connected.contains(profileID) else { return true }
+        return ClipboardPasteboardCoordinator.isDesignatedClipboardOwner(
+            profileID: profileID,
+            focusedProfileID: focusedProfileID,
+            connectedClipboardProfileIDs: connected,
+            lastActiveClipboardProfileID: lastActiveClipboardProfileID
+        )
+    }
+
+    public func recordRemoteClipboardWrite(changeCount: Int, by profileID: UUID) {
+        lastRemoteClipboardWriteChangeCount = changeCount
+        lastRemoteClipboardWriteProfileID = profileID
+        lastActiveClipboardProfileID = profileID
+    }
+
+    public func isPasteboardChangeOwnedByAnotherSession(_ changeCount: Int, for profileID: UUID) -> Bool {
+        ClipboardPasteboardCoordinator.isChangeOwnedByAnotherSession(
+            pasteboardChangeCount: changeCount,
+            profileID: profileID,
+            lastRemoteWriteChangeCount: lastRemoteClipboardWriteChangeCount,
+            lastRemoteWriteProfileID: lastRemoteClipboardWriteProfileID
+        )
     }
 
     public func syncUpdatedProfile(_ updated: ConnectionProfile, updatedPassword: String? = nil) {
@@ -972,6 +1020,13 @@ public final class SessionWindowManager: ObservableObject {
         stateCancellables.removeValue(forKey: profileID)
         changeCancellables.removeValue(forKey: profileID)
         clearFocusIfMatching(profileID: profileID)
+        if lastActiveClipboardProfileID == profileID {
+            lastActiveClipboardProfileID = nil
+        }
+        if lastRemoteClipboardWriteProfileID == profileID {
+            lastRemoteClipboardWriteProfileID = nil
+            lastRemoteClipboardWriteChangeCount = nil
+        }
     }
 
     public func status(for profileID: UUID) -> SessionState? {
@@ -1118,6 +1173,7 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
     private weak var launcherSheetWindow: NSWindow?
     private weak var shortcutToggleMenuItem: NSMenuItem?
     private weak var clipboardToggleMenuItem: NSMenuItem?
+    private weak var clipboardResyncMenuItem: NSMenuItem?
     private weak var fullScreenToggleMenuItem: NSMenuItem?
 
     public var isClosed: Bool { hasNotifiedClosed }
@@ -1429,6 +1485,15 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
         clipboardToggleMenuItem = clipboardItem
         menu.addItem(clipboardItem)
 
+        let resyncClipboardItem = NSMenuItem(
+            title: "重新同步剪贴板",
+            action: #selector(handleResyncClipboardToolbar),
+            keyEquivalent: ""
+        )
+        resyncClipboardItem.target = self
+        clipboardResyncMenuItem = resyncClipboardItem
+        menu.addItem(resyncClipboardItem)
+
         menu.addItem(.separator())
 
         let keysRoot = NSMenuItem(title: "发送 Windows 按键", action: nil, keyEquivalent: "")
@@ -1483,6 +1548,7 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
         let profile = sessionController.profile
         shortcutToggleMenuItem?.state = profile.shortcutMappingEnabled ? .on : .off
         clipboardToggleMenuItem?.state = profile.clipboardEnabled ? .on : .off
+        clipboardResyncMenuItem?.isEnabled = profile.clipboardEnabled && sessionController.sessionState.isConnected
         fullScreenToggleMenuItem?.title = isInFullScreen ? "退出全屏" : "进入全屏"
     }
 
@@ -1500,6 +1566,10 @@ public final class RemoteSessionWindowController: NSWindowController, NSWindowDe
 
     @objc private func handleToggleClipboardToolbar() {
         sessionController.toggleClipboard()
+    }
+
+    @objc private func handleResyncClipboardToolbar() {
+        sessionController.reinitializeClipboardChannel()
     }
 
     @objc private func handleFitResolutionToolbar() {

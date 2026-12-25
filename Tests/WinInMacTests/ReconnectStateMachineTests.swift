@@ -295,4 +295,55 @@ final class ReconnectStateMachineTests: XCTestCase {
             )
         )
     }
+
+    func testDisconnectedByOtherConnectionStopsAutoReconnectAndClearsCookie() {
+        XCTAssertTrue(
+            ReconnectStateMachine.isDisconnectedByOtherConnection(
+                errorCode: 0x00010005,
+                errorName: "UNKNOWN"
+            )
+        )
+        XCTAssertTrue(
+            ReconnectStateMachine.isDisconnectedByOtherConnection(
+                errorCode: 0,
+                errorName: "FREERDP_ERROR_DISCONNECTED_BY_OTHER_CONNECTION"
+            )
+        )
+        XCTAssertFalse(
+            ReconnectStateMachine.isDisconnectedByOtherConnection(
+                errorCode: 0x00010003,
+                errorName: "FREERDP_ERROR_IDLE_TIMEOUT"
+            )
+        )
+        XCTAssertTrue(
+            ReconnectStateMachine.shouldClearReconnectCookie(
+                isRemoteLogoff: false,
+                isIdleTimeout: false,
+                failedWithReconnectCookie: false,
+                isDisconnectedByOtherConnection: true
+            )
+        )
+
+        let sm = ReconnectStateMachine()
+        sm.startConnect()
+        sm.didConnect(sessionId: 42, wasReconnectAttempt: false, usedReconnectCookie: false)
+
+        let action = sm.didDisconnectByOtherConnection()
+        XCTAssertEqual(action, .cancelPendingWork)
+        if case .cannotRecover(let reason) = sm.state {
+            XCTAssertTrue(reason.contains("接管"))
+        } else {
+            XCTFail("Expected cannotRecover after takeover, got \(sm.state)")
+        }
+
+        // Wake and network changes must never revive a taken-over stale session automatically.
+        _ = sm.systemWillSleep()
+        XCTAssertEqual(sm.systemDidWake(), .none)
+        XCTAssertEqual(sm.setNetworkAvailable(false), .none)
+        XCTAssertEqual(sm.setNetworkAvailable(true), .none)
+
+        // Manual fresh reconnect remains possible.
+        XCTAssertEqual(sm.startConnect(), .connectImmediately)
+        XCTAssertEqual(sm.state, .connecting)
+    }
 }

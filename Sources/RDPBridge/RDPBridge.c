@@ -28,6 +28,7 @@
 #define WIM_LOCAL_FILEGROUP_FORMAT_ID 0xC0BCu
 #define WIM_LOCAL_PNG_FORMAT_ID 0xC0BDu
 #define WIM_MAX_LOCKED_FILE_SNAPSHOTS 8
+#define WIM_MAX_PENDING_CLIP_REQUESTS 16
 
 #include <winpr/crt.h>
 #include <winpr/file.h>
@@ -98,6 +99,12 @@ typedef struct {
     size_t count;
 } WIMLockedFileSnapshot;
 
+typedef struct {
+    uint32_t formatId;
+    WIMClipboardEncoding encoding;
+    uint32_t seq;
+} WIMPendingClipRequest;
+
 struct WIMRDPSession {
     rdpContext* rdpCtx;
     WIMRDPCallbacks callbacks;
@@ -148,13 +155,17 @@ struct WIMRDPSession {
     CliprdrClientContext* cliprdr;
     uint32_t maxMonitorAreaFactorA;
     uint32_t maxMonitorAreaFactorB;
+    bool clipChannelConnected;
     bool clipboardReady;
     bool hasServerClipCaps;
     bool serverUseLongFormatNames;
     uint32_t serverClipFlags;
     uint32_t negotiatedClipFlags;
-    uint32_t requestedClipboardFormat;
-    WIMClipboardEncoding requestedClipboardEncoding;
+    uint32_t clipFormatListSeq;
+    uint32_t clipDataRequestSeq;
+    WIMPendingClipRequest pendingClipRequests[WIM_MAX_PENDING_CLIP_REQUESTS];
+    size_t pendingClipRequestHead;
+    size_t pendingClipRequestCount;
 
     bool remoteAppMode;
     char* remoteAppProgram;
@@ -240,10 +251,62 @@ static void wim_clear_outgoing_image_locked(WIMRDPSession* session) {
     session->outgoingClipboardDibLen = 0;
 }
 
-static UINT wim_respond_with_clipboard_copy(CliprdrClientContext* cliprdr, uint8_t* copy, size_t copyLen) {
+static void wim_emit_clipboard_event(WIMRDPSession* session, const WIMClipboardEvent* ev) {
+    if (!session || !ev || !session->callbacks.onClipboardEvent) return;
+    session->callbacks.onClipboardEvent(session->callbacks.userData, ev);
+}
+
+static void wim_clip_queue_clear_locked(WIMRDPSession* session) {
+    session->pendingClipRequestHead = 0;
+    session->pendingClipRequestCount = 0;
+    memset(session->pendingClipRequests, 0, sizeof(session->pendingClipRequests));
+}
+
+static void wim_clip_queue_push_locked(WIMRDPSession* session,
+                                       uint32_t formatId,
+                                       WIMClipboardEncoding encoding,
+                                       uint32_t seq) {
+    if (session->pendingClipRequestCount >= WIM_MAX_PENDING_CLIP_REQUESTS) {
+        session->pendingClipRequestHead =
+            (session->pendingClipRequestHead + 1) % WIM_MAX_PENDING_CLIP_REQUESTS;
+        session->pendingClipRequestCount--;
+    }
+    size_t idx = (session->pendingClipRequestHead + session->pendingClipRequestCount) %
+                 WIM_MAX_PENDING_CLIP_REQUESTS;
+    session->pendingClipRequests[idx].formatId = formatId;
+    session->pendingClipRequests[idx].encoding = encoding;
+    session->pendingClipRequests[idx].seq = seq;
+    session->pendingClipRequestCount++;
+}
+
+static void wim_clip_queue_rollback_tail_locked(WIMRDPSession* session) {
+    if (session->pendingClipRequestCount > 0) {
+        session->pendingClipRequestCount--;
+    }
+}
+
+static bool wim_clip_queue_pop_locked(WIMRDPSession* session, WIMPendingClipRequest* out) {
+    if (session->pendingClipRequestCount == 0) {
+        return false;
+    }
+    if (out) {
+        *out = session->pendingClipRequests[session->pendingClipRequestHead];
+    }
+    session->pendingClipRequestHead =
+        (session->pendingClipRequestHead + 1) % WIM_MAX_PENDING_CLIP_REQUESTS;
+    session->pendingClipRequestCount--;
+    return true;
+}
+
+static UINT wim_respond_with_clipboard_copy(WIMRDPSession* session,
+                                            CliprdrClientContext* cliprdr,
+                                            uint32_t formatId,
+                                            uint8_t* copy,
+                                            size_t copyLen) {
     CLIPRDR_FORMAT_DATA_RESPONSE resp = { 0 };
     resp.common.msgType = CB_FORMAT_DATA_RESPONSE;
-    if (copy && copyLen > 0 && copyLen <= UINT32_MAX) {
+    bool hasData = (copy && copyLen > 0 && copyLen <= UINT32_MAX);
+    if (hasData) {
         resp.common.msgFlags = CB_RESPONSE_OK;
         resp.common.dataLen = (UINT32)copyLen;
         resp.requestedFormatData = copy;
@@ -252,10 +315,27 @@ static UINT wim_respond_with_clipboard_copy(CliprdrClientContext* cliprdr, uint8
     }
 
     UINT rc = CHANNEL_RC_OK;
-    if (cliprdr && cliprdr->ClientFormatDataResponse) {
+    if (session) {
+        pthread_mutex_lock(&session->channelLock);
+        if (atomic_load(&session->isConnected) && session->cliprdr == cliprdr &&
+            cliprdr && cliprdr->ClientFormatDataResponse) {
+            rc = cliprdr->ClientFormatDataResponse(cliprdr, &resp);
+        }
+        pthread_mutex_unlock(&session->channelLock);
+    } else if (cliprdr && cliprdr->ClientFormatDataResponse) {
         rc = cliprdr->ClientFormatDataResponse(cliprdr, &resp);
     }
     free(copy);
+
+    if (session) {
+        WIMClipboardEvent ev = { 0 };
+        ev.kind = WIM_CLIP_EVENT_SERVER_FORMAT_DATA_REQUEST;
+        ev.formatId = formatId;
+        ev.byteLength = hasData ? (uint32_t)copyLen : 0;
+        ev.rc = rc;
+        ev.ok = hasData && (rc == CHANNEL_RC_OK);
+        wim_emit_clipboard_event(session, &ev);
+    }
     return rc;
 }
 
@@ -348,8 +428,17 @@ static UINT wim_cliprdr_monitor_ready(CliprdrClientContext* cliprdr,
                           CB_HUGE_FILE_SUPPORT_ENABLED;
 
     bool useLongNames = false;
+    UINT capRc = CHANNEL_RC_OK;
+    UINT listRc = CHANNEL_RC_OK;
+    uint32_t initSeq = 0;
+
     if (session) {
         pthread_mutex_lock(&session->channelLock);
+        if (!atomic_load(&session->isConnected) || session->cliprdr != cliprdr) {
+            pthread_mutex_unlock(&session->channelLock);
+            return CHANNEL_RC_OK;
+        }
+        wim_clip_queue_clear_locked(session);
         if (session->hasServerClipCaps) {
             desiredFlags &= session->serverClipFlags;
         } else {
@@ -357,47 +446,64 @@ static UINT wim_cliprdr_monitor_ready(CliprdrClientContext* cliprdr,
         }
         session->negotiatedClipFlags = desiredFlags;
         useLongNames = session->serverUseLongFormatNames;
+
+        CLIPRDR_GENERAL_CAPABILITY_SET generalCap = { 0 };
+        generalCap.capabilitySetType = CB_CAPSTYPE_GENERAL;
+        generalCap.capabilitySetLength = CB_CAPSTYPE_GENERAL_LEN;
+        generalCap.version = CB_CAPS_VERSION_2;
+        generalCap.generalFlags = desiredFlags;
+
+        CLIPRDR_CAPABILITIES caps = { 0 };
+        caps.cCapabilitiesSets = 1;
+        caps.capabilitySets = (CLIPRDR_CAPABILITY_SET*)&generalCap;
+        capRc = cliprdr->ClientCapabilities(cliprdr, &caps);
+
+        /* MS-RDPECLIP requires an initial Client Format List PDU after Monitor Ready
+         * so Windows rdpclip.exe completes clipboard redirection initialization. */
+        if (capRc == CHANNEL_RC_OK && cliprdr->ClientFormatList) {
+            CLIPRDR_FORMAT_LIST initList = { 0 };
+            initList.common.msgType = CB_FORMAT_LIST;
+            initList.common.msgFlags = (!useLongNames) ? CB_ASCII_NAMES : 0;
+            initList.numFormats = 0;
+            initList.formats = NULL;
+            initSeq = ++session->clipFormatListSeq;
+            listRc = cliprdr->ClientFormatList(cliprdr, &initList);
+        }
+
+        session->clipboardReady = (capRc == CHANNEL_RC_OK && listRc == CHANNEL_RC_OK);
         pthread_mutex_unlock(&session->channelLock);
-    }
-
-    CLIPRDR_GENERAL_CAPABILITY_SET generalCap = { 0 };
-    generalCap.capabilitySetType = CB_CAPSTYPE_GENERAL;
-    generalCap.capabilitySetLength = CB_CAPSTYPE_GENERAL_LEN;
-    generalCap.version = CB_CAPS_VERSION_2;
-    generalCap.generalFlags = desiredFlags;
-
-    CLIPRDR_CAPABILITIES caps = { 0 };
-    caps.cCapabilitiesSets = 1;
-    caps.capabilitySets = (CLIPRDR_CAPABILITY_SET*)&generalCap;
-    UINT capRc = cliprdr->ClientCapabilities(cliprdr, &caps);
-
-    /* MS-RDPECLIP requires an initial Client Format List PDU after Monitor Ready
-     * so Windows rdpclip.exe completes clipboard redirection initialization. */
-    UINT listRc = CHANNEL_RC_OK;
-    if (cliprdr->ClientFormatList) {
-        CLIPRDR_FORMAT_LIST initList = { 0 };
-        initList.common.msgType = CB_FORMAT_LIST;
-        initList.common.msgFlags = (session && !useLongNames) ? CB_ASCII_NAMES : 0;
-        initList.numFormats = 0;
-        initList.formats = NULL;
-        listRc = cliprdr->ClientFormatList(cliprdr, &initList);
-    }
-
-    if (session && capRc == CHANNEL_RC_OK) {
-        pthread_mutex_lock(&session->channelLock);
-        session->clipboardReady = true;
-        pthread_mutex_unlock(&session->channelLock);
+    } else {
+        CLIPRDR_GENERAL_CAPABILITY_SET generalCap = { 0 };
+        generalCap.capabilitySetType = CB_CAPSTYPE_GENERAL;
+        generalCap.capabilitySetLength = CB_CAPSTYPE_GENERAL_LEN;
+        generalCap.version = CB_CAPS_VERSION_2;
+        generalCap.generalFlags = 0;
+        CLIPRDR_CAPABILITIES caps = { 0 };
+        caps.cCapabilitiesSets = 1;
+        caps.capabilitySets = (CLIPRDR_CAPABILITY_SET*)&generalCap;
+        capRc = cliprdr->ClientCapabilities(cliprdr, &caps);
     }
 
     fprintf(stderr,
-            "[WinInMac][Clip] MonitorReady caps=%u initList=%u flags=0x%x longNames=%d\n",
+            "[WinInMac][Clip] MonitorReady caps=%u initList=%u seq=%u flags=0x%x longNames=%d\n",
             capRc,
             listRc,
+            initSeq,
             desiredFlags,
             useLongNames ? 1 : 0);
 
-    if (session && capRc == CHANNEL_RC_OK && session->callbacks.onClipboardReady) {
-        session->callbacks.onClipboardReady(session->callbacks.userData);
+    if (session) {
+        WIMClipboardEvent ev = { 0 };
+        ev.kind = WIM_CLIP_EVENT_MONITOR_READY;
+        ev.seq = initSeq;
+        ev.flags = desiredFlags;
+        ev.rc = (capRc != CHANNEL_RC_OK) ? capRc : listRc;
+        ev.ok = (capRc == CHANNEL_RC_OK && listRc == CHANNEL_RC_OK);
+        wim_emit_clipboard_event(session, &ev);
+
+        if (ev.ok && session->callbacks.onClipboardReady) {
+            session->callbacks.onClipboardReady(session->callbacks.userData);
+        }
     }
     return capRc != CHANNEL_RC_OK ? capRc : listRc;
 }
@@ -428,23 +534,46 @@ static UINT wim_cliprdr_server_capabilities(CliprdrClientContext* cliprdr,
             "[WinInMac][Clip] ServerCapabilities flags=0x%x longNames=%d\n",
             loggedFlags,
             longNames ? 1 : 0);
+    if (session) {
+        WIMClipboardEvent ev = { 0 };
+        ev.kind = WIM_CLIP_EVENT_SERVER_CAPS;
+        ev.flags = loggedFlags;
+        ev.ok = true;
+        wim_emit_clipboard_event(session, &ev);
+    }
     return CHANNEL_RC_OK;
 }
 
 static UINT wim_cliprdr_server_format_list(CliprdrClientContext* cliprdr,
                                            const CLIPRDR_FORMAT_LIST* formatList) {
-    WIMRDPSession* session = (WIMRDPSession*)cliprdr->custom;
+    WIMRDPSession* session = cliprdr ? (WIMRDPSession*)cliprdr->custom : NULL;
     CLIPRDR_FORMAT_LIST_RESPONSE resp = { 0 };
     resp.common.msgType = CB_FORMAT_LIST_RESPONSE;
     resp.common.msgFlags = CB_RESPONSE_OK;
 
     UINT respRc = CHANNEL_RC_OK;
-    if (cliprdr->ClientFormatListResponse) {
+    if (session) {
+        pthread_mutex_lock(&session->channelLock);
+        if (atomic_load(&session->isConnected) && session->cliprdr == cliprdr &&
+            cliprdr && cliprdr->ClientFormatListResponse) {
+            respRc = cliprdr->ClientFormatListResponse(cliprdr, &resp);
+        }
+        pthread_mutex_unlock(&session->channelLock);
+    } else if (cliprdr && cliprdr->ClientFormatListResponse) {
         respRc = cliprdr->ClientFormatListResponse(cliprdr, &resp);
     }
 
-    if (!session || !formatList || !atomic_load(&session->clipboardEnabled)) {
-        (void)respRc;
+    if (!session || !formatList) {
+        return CHANNEL_RC_OK;
+    }
+
+    if (!atomic_load(&session->clipboardEnabled)) {
+        WIMClipboardEvent ev = { 0 };
+        ev.kind = WIM_CLIP_EVENT_SERVER_FORMAT_LIST_RECEIVED;
+        ev.formatCount = formatList->numFormats;
+        ev.rc = respRc;
+        ev.ok = (respRc == CHANNEL_RC_OK);
+        wim_emit_clipboard_event(session, &ev);
         return CHANNEL_RC_OK;
     }
 
@@ -507,22 +636,77 @@ static UINT wim_cliprdr_server_format_list(CliprdrClientContext* cliprdr,
         targetEncoding = WIM_CLIP_ENCODING_DIB;
     }
 
+    WIMClipboardEvent listEv = { 0 };
+    listEv.kind = WIM_CLIP_EVENT_SERVER_FORMAT_LIST_RECEIVED;
+    listEv.formatCount = formatList->numFormats;
+    listEv.formatId = targetFmt;
+    listEv.encoding = (uint32_t)targetEncoding;
+    listEv.rc = respRc;
+    listEv.ok = (respRc == CHANNEL_RC_OK);
+    wim_emit_clipboard_event(session, &listEv);
+
     if (targetFmt != 0 && cliprdr->ClientFormatDataRequest) {
-        session->requestedClipboardFormat = targetFmt;
-        session->requestedClipboardEncoding = targetEncoding;
-        CLIPRDR_FORMAT_DATA_REQUEST req = { 0 };
-        req.common.msgType = CB_FORMAT_DATA_REQUEST;
-        req.common.dataLen = 4;
-        req.requestedFormatId = targetFmt;
-        return cliprdr->ClientFormatDataRequest(cliprdr, &req);
+        UINT reqRc = CHANNEL_RC_OK;
+        uint32_t reqSeq = 0;
+        bool attempted = false;
+
+        pthread_mutex_lock(&session->channelLock);
+        if (atomic_load(&session->isConnected) && session->cliprdr == cliprdr) {
+            attempted = true;
+            reqSeq = ++session->clipDataRequestSeq;
+            wim_clip_queue_push_locked(session, targetFmt, targetEncoding, reqSeq);
+            CLIPRDR_FORMAT_DATA_REQUEST req = { 0 };
+            req.common.msgType = CB_FORMAT_DATA_REQUEST;
+            req.common.dataLen = 4;
+            req.requestedFormatId = targetFmt;
+            reqRc = cliprdr->ClientFormatDataRequest(cliprdr, &req);
+            if (reqRc != CHANNEL_RC_OK) {
+                wim_clip_queue_rollback_tail_locked(session);
+            }
+        }
+        pthread_mutex_unlock(&session->channelLock);
+
+        if (attempted) {
+            WIMClipboardEvent reqEv = { 0 };
+            reqEv.kind = WIM_CLIP_EVENT_CLIENT_FORMAT_DATA_REQUEST_SENT;
+            reqEv.seq = reqSeq;
+            reqEv.formatId = targetFmt;
+            reqEv.encoding = (uint32_t)targetEncoding;
+            reqEv.rc = reqRc;
+            reqEv.ok = (reqRc == CHANNEL_RC_OK);
+            wim_emit_clipboard_event(session, &reqEv);
+        }
+        return reqRc;
     }
     return CHANNEL_RC_OK;
 }
 
 static UINT wim_cliprdr_server_format_list_response(CliprdrClientContext* cliprdr,
                                                     const CLIPRDR_FORMAT_LIST_RESPONSE* response) {
-    (void)cliprdr;
-    (void)response;
+    WIMRDPSession* session = cliprdr ? (WIMRDPSession*)cliprdr->custom : NULL;
+    if (!session || !response) {
+        return CHANNEL_RC_OK;
+    }
+    UINT16 flags = response->common.msgFlags;
+    bool ok = (flags & CB_RESPONSE_OK) != 0 && (flags & CB_RESPONSE_FAIL) == 0;
+    uint32_t seq = 0;
+    pthread_mutex_lock(&session->channelLock);
+    seq = session->clipFormatListSeq;
+    pthread_mutex_unlock(&session->channelLock);
+
+    if (!ok) {
+        fprintf(stderr,
+                "[WinInMac][Clip] ServerFormatListResponse FAILED seq=%u flags=0x%x\n",
+                seq,
+                flags);
+    }
+
+    WIMClipboardEvent ev = { 0 };
+    ev.kind = WIM_CLIP_EVENT_SERVER_FORMAT_LIST_RESPONSE;
+    ev.seq = seq;
+    ev.flags = flags;
+    ev.ok = ok;
+    wim_emit_clipboard_event(session, &ev);
     return CHANNEL_RC_OK;
 }
 
@@ -588,16 +772,32 @@ static UINT wim_cliprdr_server_unlock_clipboard_data(CliprdrClientContext* clipr
 
 static UINT wim_cliprdr_server_format_data_request(CliprdrClientContext* cliprdr,
                                                    const CLIPRDR_FORMAT_DATA_REQUEST* request) {
-    WIMRDPSession* session = (WIMRDPSession*)cliprdr->custom;
+    WIMRDPSession* session = cliprdr ? (WIMRDPSession*)cliprdr->custom : NULL;
     CLIPRDR_FORMAT_DATA_RESPONSE resp = { 0 };
     resp.common.msgType = CB_FORMAT_DATA_RESPONSE;
 
     if (!session || !atomic_load(&session->clipboardEnabled) || !request) {
         resp.common.msgFlags = CB_RESPONSE_FAIL;
-        if (cliprdr->ClientFormatDataResponse) {
-            return cliprdr->ClientFormatDataResponse(cliprdr, &resp);
+        UINT rc = CHANNEL_RC_OK;
+        if (session) {
+            pthread_mutex_lock(&session->channelLock);
+            if (atomic_load(&session->isConnected) && session->cliprdr == cliprdr &&
+                cliprdr && cliprdr->ClientFormatDataResponse) {
+                rc = cliprdr->ClientFormatDataResponse(cliprdr, &resp);
+            }
+            pthread_mutex_unlock(&session->channelLock);
+        } else if (cliprdr && cliprdr->ClientFormatDataResponse) {
+            rc = cliprdr->ClientFormatDataResponse(cliprdr, &resp);
         }
-        return CHANNEL_RC_OK;
+        if (session && request) {
+            WIMClipboardEvent ev = { 0 };
+            ev.kind = WIM_CLIP_EVENT_SERVER_FORMAT_DATA_REQUEST;
+            ev.formatId = request->requestedFormatId;
+            ev.rc = rc;
+            ev.ok = false;
+            wim_emit_clipboard_event(session, &ev);
+        }
+        return rc;
     }
 
     if (request->requestedFormatId == WIM_LOCAL_FILEGROUP_FORMAT_ID) {
@@ -674,10 +874,21 @@ static UINT wim_cliprdr_server_format_data_request(CliprdrClientContext* cliprdr
         }
 
         UINT rc = CHANNEL_RC_OK;
-        if (cliprdr->ClientFormatDataResponse) {
+        pthread_mutex_lock(&session->channelLock);
+        if (atomic_load(&session->isConnected) && session->cliprdr == cliprdr &&
+            cliprdr && cliprdr->ClientFormatDataResponse) {
             rc = cliprdr->ClientFormatDataResponse(cliprdr, &resp);
         }
+        pthread_mutex_unlock(&session->channelLock);
         free(serialized);
+
+        WIMClipboardEvent ev = { 0 };
+        ev.kind = WIM_CLIP_EVENT_SERVER_FORMAT_DATA_REQUEST;
+        ev.formatId = request->requestedFormatId;
+        ev.byteLength = ok ? serializedLen : 0;
+        ev.rc = rc;
+        ev.ok = ok && (rc == CHANNEL_RC_OK);
+        wim_emit_clipboard_event(session, &ev);
         return rc;
     }
 
@@ -690,7 +901,7 @@ static UINT wim_cliprdr_server_format_data_request(CliprdrClientContext* cliprdr
             if (copy) memcpy(copy, session->outgoingClipboardPng, copyLen);
         }
         pthread_mutex_unlock(&session->clipLock);
-        return wim_respond_with_clipboard_copy(cliprdr, copy, copyLen);
+        return wim_respond_with_clipboard_copy(session, cliprdr, request->requestedFormatId, copy, copyLen);
     }
 
     if (request->requestedFormatId == CF_DIB) {
@@ -702,15 +913,26 @@ static UINT wim_cliprdr_server_format_data_request(CliprdrClientContext* cliprdr
             if (copy) memcpy(copy, session->outgoingClipboardDib, copyLen);
         }
         pthread_mutex_unlock(&session->clipLock);
-        return wim_respond_with_clipboard_copy(cliprdr, copy, copyLen);
+        return wim_respond_with_clipboard_copy(session, cliprdr, request->requestedFormatId, copy, copyLen);
     }
 
     if (request->requestedFormatId != CF_UNICODETEXT) {
         resp.common.msgFlags = CB_RESPONSE_FAIL;
-        if (cliprdr->ClientFormatDataResponse) {
-            return cliprdr->ClientFormatDataResponse(cliprdr, &resp);
+        UINT rc = CHANNEL_RC_OK;
+        pthread_mutex_lock(&session->channelLock);
+        if (atomic_load(&session->isConnected) && session->cliprdr == cliprdr &&
+            cliprdr && cliprdr->ClientFormatDataResponse) {
+            rc = cliprdr->ClientFormatDataResponse(cliprdr, &resp);
         }
-        return CHANNEL_RC_OK;
+        pthread_mutex_unlock(&session->channelLock);
+
+        WIMClipboardEvent ev = { 0 };
+        ev.kind = WIM_CLIP_EVENT_SERVER_FORMAT_DATA_REQUEST;
+        ev.formatId = request->requestedFormatId;
+        ev.rc = rc;
+        ev.ok = false;
+        wim_emit_clipboard_event(session, &ev);
+        return rc;
     }
 
     pthread_mutex_lock(&session->clipLock);
@@ -722,23 +944,38 @@ static UINT wim_cliprdr_server_format_data_request(CliprdrClientContext* cliprdr
     }
     pthread_mutex_unlock(&session->clipLock);
 
-    return wim_respond_with_clipboard_copy(cliprdr, copy, copyLen);
+    return wim_respond_with_clipboard_copy(session, cliprdr, request->requestedFormatId, copy, copyLen);
 }
 
 static UINT wim_cliprdr_server_format_data_response(CliprdrClientContext* cliprdr,
                                                     const CLIPRDR_FORMAT_DATA_RESPONSE* response) {
-    WIMRDPSession* session = (WIMRDPSession*)cliprdr->custom;
-    if (!session || !atomic_load(&session->clipboardEnabled) || !response) {
-        if (session) {
-            session->requestedClipboardEncoding = WIM_CLIP_ENCODING_NONE;
-        }
+    WIMRDPSession* session = cliprdr ? (WIMRDPSession*)cliprdr->custom : NULL;
+    if (!session || !response) {
         return CHANNEL_RC_OK;
     }
 
-    WIMClipboardEncoding enc = session->requestedClipboardEncoding;
-    session->requestedClipboardEncoding = WIM_CLIP_ENCODING_NONE;
+    WIMPendingClipRequest pending = { 0 };
+    bool hadPending = false;
+    pthread_mutex_lock(&session->channelLock);
+    hadPending = wim_clip_queue_pop_locked(session, &pending);
+    pthread_mutex_unlock(&session->channelLock);
 
-    if (!(response->common.msgFlags & CB_RESPONSE_OK) ||
+    WIMClipboardEncoding enc = hadPending ? pending.encoding : WIM_CLIP_ENCODING_NONE;
+    bool okFlag = (response->common.msgFlags & CB_RESPONSE_OK) != 0 &&
+                  (response->common.msgFlags & CB_RESPONSE_FAIL) == 0;
+
+    WIMClipboardEvent ev = { 0 };
+    ev.kind = WIM_CLIP_EVENT_SERVER_FORMAT_DATA_RESPONSE;
+    ev.seq = pending.seq;
+    ev.flags = response->common.msgFlags;
+    ev.formatId = pending.formatId;
+    ev.encoding = (uint32_t)enc;
+    ev.byteLength = okFlag ? response->common.dataLen : 0;
+    ev.ok = okFlag;
+    wim_emit_clipboard_event(session, &ev);
+
+    if (!atomic_load(&session->clipboardEnabled) ||
+        !okFlag ||
         !response->requestedFormatData ||
         response->common.dataLen == 0) {
         return CHANNEL_RC_OK;
@@ -870,6 +1107,24 @@ static UINT wim_cliprdr_server_format_data_response(CliprdrClientContext* cliprd
     return CHANNEL_RC_OK;
 }
 
+static UINT wim_cliprdr_send_file_contents_response(WIMRDPSession* session,
+                                                    CliprdrClientContext* cliprdr,
+                                                    const CLIPRDR_FILE_CONTENTS_RESPONSE* resp) {
+    if (!cliprdr || !resp) return CHANNEL_RC_OK;
+    UINT rc = CHANNEL_RC_OK;
+    if (session) {
+        pthread_mutex_lock(&session->channelLock);
+        if (atomic_load(&session->isConnected) && session->cliprdr == cliprdr &&
+            cliprdr->ClientFileContentsResponse) {
+            rc = cliprdr->ClientFileContentsResponse(cliprdr, resp);
+        }
+        pthread_mutex_unlock(&session->channelLock);
+    } else if (cliprdr->ClientFileContentsResponse) {
+        rc = cliprdr->ClientFileContentsResponse(cliprdr, resp);
+    }
+    return rc;
+}
+
 static UINT wim_cliprdr_server_file_contents_request(CliprdrClientContext* cliprdr,
                                                      const CLIPRDR_FILE_CONTENTS_REQUEST* request) {
     WIMRDPSession* session = cliprdr ? (WIMRDPSession*)cliprdr->custom : NULL;
@@ -881,10 +1136,7 @@ static UINT wim_cliprdr_server_file_contents_request(CliprdrClientContext* clipr
         (request->dwFlags & (FILECONTENTS_SIZE | FILECONTENTS_RANGE)) ==
             (FILECONTENTS_SIZE | FILECONTENTS_RANGE)) {
         resp.common.msgFlags = CB_RESPONSE_FAIL;
-        if (cliprdr && cliprdr->ClientFileContentsResponse) {
-            return cliprdr->ClientFileContentsResponse(cliprdr, &resp);
-        }
-        return CHANNEL_RC_OK;
+        return wim_cliprdr_send_file_contents_response(session, cliprdr, &resp);
     }
 
     char* targetPath = NULL;
@@ -922,10 +1174,7 @@ static UINT wim_cliprdr_server_file_contents_request(CliprdrClientContext* clipr
 
     if (!found) {
         resp.common.msgFlags = CB_RESPONSE_FAIL;
-        if (cliprdr->ClientFileContentsResponse) {
-            return cliprdr->ClientFileContentsResponse(cliprdr, &resp);
-        }
-        return CHANNEL_RC_OK;
+        return wim_cliprdr_send_file_contents_response(session, cliprdr, &resp);
     }
 
     if (request->dwFlags & FILECONTENTS_SIZE) {
@@ -936,20 +1185,14 @@ static UINT wim_cliprdr_server_file_contents_request(CliprdrClientContext* clipr
         resp.common.msgFlags = CB_RESPONSE_OK;
         resp.cbRequested = 8;
         resp.requestedData = sizeBuf;
-        if (cliprdr->ClientFileContentsResponse) {
-            return cliprdr->ClientFileContentsResponse(cliprdr, &resp);
-        }
-        return CHANNEL_RC_OK;
+        return wim_cliprdr_send_file_contents_response(session, cliprdr, &resp);
     }
 
     if (request->dwFlags & FILECONTENTS_RANGE) {
         if (targetIsDir || !targetPath) {
             free(targetPath);
             resp.common.msgFlags = CB_RESPONSE_FAIL;
-            if (cliprdr->ClientFileContentsResponse) {
-                return cliprdr->ClientFileContentsResponse(cliprdr, &resp);
-            }
-            return CHANNEL_RC_OK;
+            return wim_cliprdr_send_file_contents_response(session, cliprdr, &resp);
         }
 
         if (request->cbRequested == 0) {
@@ -957,10 +1200,7 @@ static UINT wim_cliprdr_server_file_contents_request(CliprdrClientContext* clipr
             resp.common.msgFlags = CB_RESPONSE_OK;
             resp.cbRequested = 0;
             resp.requestedData = NULL;
-            if (cliprdr->ClientFileContentsResponse) {
-                return cliprdr->ClientFileContentsResponse(cliprdr, &resp);
-            }
-            return CHANNEL_RC_OK;
+            return wim_cliprdr_send_file_contents_response(session, cliprdr, &resp);
         }
 
         uint32_t reqLen = request->cbRequested <= WIM_MAX_LOCAL_FILE_CHUNK
@@ -970,10 +1210,7 @@ static UINT wim_cliprdr_server_file_contents_request(CliprdrClientContext* clipr
         if (rawOffset > (uint64_t)INT64_MAX || (uint64_t)reqLen > (uint64_t)INT64_MAX - rawOffset) {
             free(targetPath);
             resp.common.msgFlags = CB_RESPONSE_FAIL;
-            if (cliprdr->ClientFileContentsResponse) {
-                return cliprdr->ClientFileContentsResponse(cliprdr, &resp);
-            }
-            return CHANNEL_RC_OK;
+            return wim_cliprdr_send_file_contents_response(session, cliprdr, &resp);
         }
 
         uint8_t* buf = (uint8_t*)malloc(reqLen);
@@ -985,10 +1222,7 @@ static UINT wim_cliprdr_server_file_contents_request(CliprdrClientContext* clipr
             if (fd >= 0) close(fd);
             free(buf);
             resp.common.msgFlags = CB_RESPONSE_FAIL;
-            if (cliprdr->ClientFileContentsResponse) {
-                return cliprdr->ClientFileContentsResponse(cliprdr, &resp);
-            }
-            return CHANNEL_RC_OK;
+            return wim_cliprdr_send_file_contents_response(session, cliprdr, &resp);
         }
 
         off_t offset = (off_t)rawOffset;
@@ -1012,29 +1246,20 @@ static UINT wim_cliprdr_server_file_contents_request(CliprdrClientContext* clipr
         if (readFailed) {
             free(buf);
             resp.common.msgFlags = CB_RESPONSE_FAIL;
-            if (cliprdr->ClientFileContentsResponse) {
-                return cliprdr->ClientFileContentsResponse(cliprdr, &resp);
-            }
-            return CHANNEL_RC_OK;
+            return wim_cliprdr_send_file_contents_response(session, cliprdr, &resp);
         }
 
         resp.common.msgFlags = CB_RESPONSE_OK;
         resp.cbRequested = (UINT32)totalRead;
         resp.requestedData = buf;
-        UINT rc = CHANNEL_RC_OK;
-        if (cliprdr->ClientFileContentsResponse) {
-            rc = cliprdr->ClientFileContentsResponse(cliprdr, &resp);
-        }
+        UINT rc = wim_cliprdr_send_file_contents_response(session, cliprdr, &resp);
         free(buf);
         return rc;
     }
 
     free(targetPath);
     resp.common.msgFlags = CB_RESPONSE_FAIL;
-    if (cliprdr->ClientFileContentsResponse) {
-        return cliprdr->ClientFileContentsResponse(cliprdr, &resp);
-    }
-    return CHANNEL_RC_OK;
+    return wim_cliprdr_send_file_contents_response(session, cliprdr, &resp);
 }
 
 static UINT wim_cliprdr_server_file_contents_response(CliprdrClientContext* cliprdr,
@@ -1436,7 +1661,15 @@ static void wim_on_channel_connected(void* context, const ChannelConnectedEventA
             cliprdr->ServerFileContentsRequest = wim_cliprdr_server_file_contents_request;
             cliprdr->ServerFileContentsResponse = wim_cliprdr_server_file_contents_response;
             session->cliprdr = cliprdr;
+            session->clipChannelConnected = true;
+            session->clipboardReady = false;
+            wim_clip_queue_clear_locked(session);
             pthread_mutex_unlock(&session->channelLock);
+
+            WIMClipboardEvent ev = { 0 };
+            ev.kind = WIM_CLIP_EVENT_CHANNEL_CONNECTED;
+            ev.ok = true;
+            wim_emit_clipboard_event(session, &ev);
         }
     } else if (strcmp(e->name, RAIL_SVC_CHANNEL_NAME) == 0) {
         fprintf(stderr, "[WinInMac][RDP] Channel connected: %s\n", e->name);
@@ -1464,22 +1697,33 @@ static void wim_on_channel_connected(void* context, const ChannelConnectedEventA
 static void wim_on_channel_disconnected(void* context, const ChannelDisconnectedEventArgs* e) {
     rdpContext* rdpCtx = (rdpContext*)context;
     WIMRDPSession* session = wim_session_from_context(rdpCtx);
+    bool emitClipDisconnected = false;
     if (session && e && e->name) {
         pthread_mutex_lock(&session->channelLock);
         if (strcmp(e->name, DISP_DVC_CHANNEL_NAME) == 0) {
             session->disp = NULL;
         } else if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0) {
+            emitClipDisconnected = session->clipChannelConnected;
             session->cliprdr = NULL;
+            session->clipChannelConnected = false;
             session->clipboardReady = false;
             session->hasServerClipCaps = false;
             session->serverUseLongFormatNames = false;
             session->serverClipFlags = 0;
             session->negotiatedClipFlags = 0;
+            wim_clip_queue_clear_locked(session);
         } else if (strcmp(e->name, RAIL_SVC_CHANNEL_NAME) == 0) {
             session->rail = NULL;
             session->railReady = false;
         }
         pthread_mutex_unlock(&session->channelLock);
+    }
+    if (session && emitClipDisconnected) {
+        fprintf(stderr, "[WinInMac][RDP] Channel disconnected: %s\n", CLIPRDR_SVC_CHANNEL_NAME);
+        WIMClipboardEvent ev = { 0 };
+        ev.kind = WIM_CLIP_EVENT_CHANNEL_DISCONNECTED;
+        ev.ok = false;
+        wim_emit_clipboard_event(session, &ev);
     }
     freerdp_client_OnChannelDisconnectedEventHandler(context, e);
 }
@@ -1888,6 +2132,7 @@ static void wim_post_disconnect(freerdp* instance) {
     atomic_store(&session->isConnected, false);
     session->disp = NULL;
     session->cliprdr = NULL;
+    session->clipChannelConnected = false;
     session->rail = NULL;
     session->railReady = false;
     session->clipboardReady = false;
@@ -1895,6 +2140,7 @@ static void wim_post_disconnect(freerdp* instance) {
     session->serverUseLongFormatNames = false;
     session->serverClipFlags = 0;
     session->negotiatedClipFlags = 0;
+    wim_clip_queue_clear_locked(session);
     pthread_mutex_unlock(&session->channelLock);
 
     pthread_mutex_lock(&session->clipLock);
@@ -1997,10 +2243,12 @@ static void* wim_worker_main(void* arg) {
     atomic_store(&session->isConnected, false);
     session->disp = NULL;
     session->cliprdr = NULL;
+    session->clipChannelConnected = false;
     session->rail = NULL;
     session->railReady = false;
     session->clipboardReady = false;
     session->hasServerClipCaps = false;
+    wim_clip_queue_clear_locked(session);
     pthread_mutex_unlock(&session->channelLock);
 
     freerdp_disconnect(instance);
@@ -2358,6 +2606,7 @@ void wim_rdp_set_clipboard_enabled(WIMRDPSession* session, bool enabled) {
         pthread_mutex_unlock(&session->clipLock);
 
         pthread_mutex_lock(&session->channelLock);
+        wim_clip_queue_clear_locked(session);
         if (atomic_load(&session->isConnected) && session->clipboardReady &&
             session->cliprdr && session->cliprdr->ClientFormatList) {
             CLIPRDR_FORMAT_LIST emptyList = { 0 };
@@ -2365,10 +2614,90 @@ void wim_rdp_set_clipboard_enabled(WIMRDPSession* session, bool enabled) {
             emptyList.common.msgFlags = session->serverUseLongFormatNames ? 0 : CB_ASCII_NAMES;
             emptyList.numFormats = 0;
             emptyList.formats = NULL;
+            (void)++session->clipFormatListSeq;
             (void)session->cliprdr->ClientFormatList(session->cliprdr, &emptyList);
         }
         pthread_mutex_unlock(&session->channelLock);
     }
+}
+
+bool wim_rdp_clipboard_reinitialize(WIMRDPSession* session) {
+    if (!session || !atomic_load(&session->clipboardEnabled)) {
+        return false;
+    }
+
+    UINT capRc = CHANNEL_RC_OK;
+    UINT listRc = CHANNEL_RC_OK;
+    UINT32 desiredFlags = 0;
+    uint32_t seq = 0;
+    bool attempted = false;
+
+    pthread_mutex_lock(&session->channelLock);
+    if (atomic_load(&session->isConnected) && session->cliprdr &&
+        session->cliprdr->ClientCapabilities && session->cliprdr->ClientFormatList) {
+        attempted = true;
+        wim_clip_queue_clear_locked(session);
+
+        desiredFlags = CB_USE_LONG_FORMAT_NAMES |
+                       CB_STREAM_FILECLIP_ENABLED |
+                       CB_FILECLIP_NO_FILE_PATHS |
+                       CB_CAN_LOCK_CLIPDATA |
+                       CB_HUGE_FILE_SUPPORT_ENABLED;
+        if (session->hasServerClipCaps) {
+            desiredFlags &= session->serverClipFlags;
+        } else {
+            desiredFlags = 0;
+        }
+        session->negotiatedClipFlags = desiredFlags;
+        bool useLongNames = session->serverUseLongFormatNames;
+
+        CLIPRDR_GENERAL_CAPABILITY_SET generalCap = { 0 };
+        generalCap.capabilitySetType = CB_CAPSTYPE_GENERAL;
+        generalCap.capabilitySetLength = CB_CAPSTYPE_GENERAL_LEN;
+        generalCap.version = CB_CAPS_VERSION_2;
+        generalCap.generalFlags = desiredFlags;
+
+        CLIPRDR_CAPABILITIES caps = { 0 };
+        caps.cCapabilitiesSets = 1;
+        caps.capabilitySets = (CLIPRDR_CAPABILITY_SET*)&generalCap;
+        capRc = session->cliprdr->ClientCapabilities(session->cliprdr, &caps);
+
+        if (capRc == CHANNEL_RC_OK) {
+            CLIPRDR_FORMAT_LIST initList = { 0 };
+            initList.common.msgType = CB_FORMAT_LIST;
+            initList.common.msgFlags = useLongNames ? 0 : CB_ASCII_NAMES;
+            initList.numFormats = 0;
+            initList.formats = NULL;
+            seq = ++session->clipFormatListSeq;
+            listRc = session->cliprdr->ClientFormatList(session->cliprdr, &initList);
+        }
+        if (capRc == CHANNEL_RC_OK && listRc == CHANNEL_RC_OK) {
+            session->clipboardReady = true;
+        }
+    }
+    pthread_mutex_unlock(&session->channelLock);
+
+    if (!attempted) {
+        return false;
+    }
+
+    UINT combinedRc = (capRc != CHANNEL_RC_OK) ? capRc : listRc;
+    bool ok = (combinedRc == CHANNEL_RC_OK);
+    fprintf(stderr,
+            "[WinInMac][Clip] Reinitialize caps=%u list=%u seq=%u flags=0x%x\n",
+            capRc,
+            listRc,
+            seq,
+            desiredFlags);
+
+    WIMClipboardEvent ev = { 0 };
+    ev.kind = WIM_CLIP_EVENT_REINIT_SENT;
+    ev.seq = seq;
+    ev.flags = desiredFlags;
+    ev.rc = combinedRc;
+    ev.ok = ok;
+    wim_emit_clipboard_event(session, &ev);
+    return ok;
 }
 
 bool wim_rdp_clipboard_announce_utf16(WIMRDPSession* session,
@@ -2411,8 +2740,20 @@ bool wim_rdp_clipboard_announce_utf16(WIMRDPSession* session,
     list.numFormats = 1;
     list.formats = &format;
 
+    uint32_t seq = ++session->clipFormatListSeq;
     UINT rc = session->cliprdr->ClientFormatList(session->cliprdr, &list);
     pthread_mutex_unlock(&session->channelLock);
+
+    WIMClipboardEvent ev = { 0 };
+    ev.kind = WIM_CLIP_EVENT_CLIENT_FORMAT_LIST_SENT;
+    ev.seq = seq;
+    ev.formatId = CF_UNICODETEXT;
+    ev.formatCount = 1;
+    ev.encoding = (uint32_t)WIM_CLIP_ENCODING_UTF16LE;
+    ev.byteLength = (uint32_t)byteLength;
+    ev.rc = rc;
+    ev.ok = (rc == CHANNEL_RC_OK);
+    wim_emit_clipboard_event(session, &ev);
     return rc == CHANNEL_RC_OK;
 }
 
@@ -2468,8 +2809,19 @@ bool wim_rdp_clipboard_announce_files(WIMRDPSession* session,
     list.numFormats = 1;
     list.formats = &format;
 
+    uint32_t seq = ++session->clipFormatListSeq;
     UINT rc = session->cliprdr->ClientFormatList(session->cliprdr, &list);
     pthread_mutex_unlock(&session->channelLock);
+
+    WIMClipboardEvent ev = { 0 };
+    ev.kind = WIM_CLIP_EVENT_CLIENT_FORMAT_LIST_SENT;
+    ev.seq = seq;
+    ev.formatId = WIM_LOCAL_FILEGROUP_FORMAT_ID;
+    ev.formatCount = (uint32_t)(count <= UINT32_MAX ? count : UINT32_MAX);
+    ev.encoding = (uint32_t)WIM_CLIP_ENCODING_FILE_LIST;
+    ev.rc = rc;
+    ev.ok = (rc == CHANNEL_RC_OK);
+    wim_emit_clipboard_event(session, &ev);
     return rc == CHANNEL_RC_OK;
 }
 
@@ -2551,8 +2903,20 @@ bool wim_rdp_clipboard_announce_image(WIMRDPSession* session,
     list.numFormats = numFormats;
     list.formats = formats;
 
+    uint32_t seq = ++session->clipFormatListSeq;
     UINT rc = session->cliprdr->ClientFormatList(session->cliprdr, &list);
     pthread_mutex_unlock(&session->channelLock);
+
+    WIMClipboardEvent ev = { 0 };
+    ev.kind = WIM_CLIP_EVENT_CLIENT_FORMAT_LIST_SENT;
+    ev.seq = seq;
+    ev.formatId = formats[0].formatId;
+    ev.formatCount = numFormats;
+    ev.encoding = (uint32_t)((pngLength > 0) ? WIM_CLIP_ENCODING_PNG : WIM_CLIP_ENCODING_DIB);
+    ev.byteLength = (uint32_t)(pngLength > 0 ? pngLength : dibLength);
+    ev.rc = rc;
+    ev.ok = (rc == CHANNEL_RC_OK);
+    wim_emit_clipboard_event(session, &ev);
     return rc == CHANNEL_RC_OK;
 }
 

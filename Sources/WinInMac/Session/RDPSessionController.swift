@@ -425,6 +425,8 @@ public final class RDPSessionController: ObservableObject {
     @Published public private(set) var remoteSize: CGSize = .zero
     @Published public private(set) var displayControlSupported: Bool = false
     @Published public private(set) var clipboardTransferStatus: String?
+    @Published public private(set) var clipboardHealthState: ClipboardChannelHealthState = .idle
+    @Published public private(set) var clipboardStallBannerDismissed: Bool = false
     @Published public private(set) var lastFailureWasAuth: Bool = false
     @Published public var showingPasswordReentry: Bool = false
     @Published public var pendingCertificateChallenge: CertificateChallenge?
@@ -497,6 +499,7 @@ public final class RDPSessionController: ObservableObject {
 
     private var reconnectTimer: Timer?
     private var wakeConnectWorkItem: DispatchWorkItem?
+    private var pendingTeardownConnectWorkItem: DispatchWorkItem?
     private var noticeDismissWorkItem: DispatchWorkItem?
     private var pathMonitor: NWPathMonitor?
     private var lastNetworkStatus: NWPath.Status?
@@ -509,8 +512,10 @@ public final class RDPSessionController: ObservableObject {
     }
 
     // Clipboard sync state
+    private let clipboardMonitor = ClipboardChannelMonitor()
     private var clipboardPollTimer: Timer?
     private var clipboardReadyReceived: Bool = false
+    private var didLogBackgroundClipboardSkip: Bool = false
     private var lastPasteboardChangeCount: Int = NSPasteboard.general.changeCount
     private var lastInjectedFromWindowsText: String?
     private var lastInjectedFromWindowsFilePaths: [String]?
@@ -546,6 +551,7 @@ public final class RDPSessionController: ObservableObject {
     deinit {
         pathMonitor?.cancel()
         wakeConnectWorkItem?.cancel()
+        pendingTeardownConnectWorkItem?.cancel()
         noticeDismissWorkItem?.cancel()
         activeClipboardEnumerationTask?.cancel()
         activeClipboardImageTask?.cancel()
@@ -681,11 +687,17 @@ public final class RDPSessionController: ObservableObject {
         reconnectTimer?.invalidate()
         reconnectTimer = nil
         userInitiatedDisconnect = false
+        let useCookie = hasReconnectCookie && !clipboardHealthState.isStalled
+        if clipboardHealthState.isStalled {
+            AppLogger.clipboard.notice(
+                "Manual reconnect while clipboard stalled (\(self.clipboardHealthState.diagnosticName, privacy: .public)); bypassing auto-reconnect cookie for clean channel reinit"
+            )
+        }
         isReconnectAttempt = true
         let action = stateMachine.retryNow()
         syncStateFromMachine()
         if action == .connectImmediately {
-            beginRDPSession(usingReconnectCookie: hasReconnectCookie)
+            beginRDPSession(usingReconnectCookie: useCookie)
         }
     }
 
@@ -790,6 +802,8 @@ public final class RDPSessionController: ObservableObject {
         if let session = rdpSession {
             wim_rdp_set_clipboard_enabled(session, updated.clipboardEnabled)
         }
+        clipboardMonitor.setClipboardEnabled(updated.clipboardEnabled)
+        syncClipboardHealthState()
         if updated.clipboardEnabled {
             startClipboardPollingIfNeeded()
             if clipboardBecameEnabled && sessionState.isConnected {
@@ -814,6 +828,30 @@ public final class RDPSessionController: ObservableObject {
         var updated = profile
         updated.clipboardEnabled.toggle()
         updateProfileSettings(updated)
+    }
+
+    public func dismissClipboardStallBanner() {
+        clipboardStallBannerDismissed = true
+    }
+
+    public func reinitializeClipboardChannel() {
+        guard profile.clipboardEnabled, sessionState.isConnected, let session = rdpSession else {
+            showClipboardStatus("当前会话未连接或未开启剪贴板")
+            return
+        }
+        clipboardStallBannerDismissed = false
+        let sent = wim_rdp_clipboard_reinitialize(session)
+        let currentReason = clipboardMonitor.state.stallReason
+        clipboardMonitor.didSendSoftReinitialize(ok: sent, reason: currentReason)
+        syncClipboardHealthState()
+        AppLogger.clipboard.info(
+            "Manual clipboard reinitialize requested gen=\(self.sessionGeneration, privacy: .public) sent=\(sent, privacy: .public) state=\(self.clipboardMonitor.state.diagnosticName, privacy: .public)"
+        )
+        if sent {
+            showClipboardStatus("正在重新同步剪贴板通道...")
+        } else {
+            showClipboardStatus("剪贴板通道未就绪，请尝试重新连接或在 Windows 重启 rdpclip.exe")
+        }
     }
 
     public func updateSavedWindowFrame(_ rect: WindowFrameRect) {
@@ -1206,9 +1244,29 @@ public final class RDPSessionController: ObservableObject {
               sessionState.isConnected,
               clipboardReadyReceived,
               let session = rdpSession else { return }
+
+        let isOwner = SessionWindowManager.shared.isDesignatedClipboardOwner(for: profile.id)
+        if !isOwner {
+            if !didLogBackgroundClipboardSkip {
+                didLogBackgroundClipboardSkip = true
+                AppLogger.clipboard.info(
+                    "Deferring Mac->Windows clipboard sync on non-active session gen=\(self.sessionGeneration, privacy: .public)"
+                )
+            }
+            return
+        }
+        didLogBackgroundClipboardSkip = false
+
         let pb = NSPasteboard.general
-        guard force || pb.changeCount != lastPasteboardChangeCount else { return }
-        lastPasteboardChangeCount = pb.changeCount
+        let currentChangeCount = pb.changeCount
+        guard force || currentChangeCount != lastPasteboardChangeCount else { return }
+
+        if !clipboardMonitor.canSendClientFormatListImmediately {
+            clipboardMonitor.markDeferredOutgoingSync()
+            return
+        }
+
+        lastPasteboardChangeCount = currentChangeCount
 
         let fileURLs = (pb.readObjects(
             forClasses: [NSURL.self],
@@ -1261,10 +1319,13 @@ public final class RDPSessionController: ObservableObject {
                 AppLogger.clipboard.notice("Skipped outgoing clipboard text exceeding size limit")
                 return
             }
+            var sent = false
             utf16Data.withUnsafeBytes { rawBuffer in
                 guard let ptr = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return }
-                _ = wim_rdp_clipboard_announce_utf16(session, ptr, utf16Data.count)
+                sent = wim_rdp_clipboard_announce_utf16(session, ptr, utf16Data.count)
             }
+            clipboardMonitor.didSendClientFormatList(ok: sent)
+            syncClipboardHealthState()
             return
         }
 
@@ -1308,13 +1369,14 @@ public final class RDPSessionController: ObservableObject {
                 return
             }
             self.lastInjectedFromWindowsImageDigest = nil
+            var sent = false
             encoded.pngData.withUnsafeBytes { pngBuf in
                 encoded.dibData.withUnsafeBytes { dibBuf in
                     guard let pngPtr = pngBuf.bindMemory(to: UInt8.self).baseAddress,
                           let dibPtr = dibBuf.bindMemory(to: UInt8.self).baseAddress else {
                         return
                     }
-                    _ = wim_rdp_clipboard_announce_image(
+                    sent = wim_rdp_clipboard_announce_image(
                         activeSession,
                         pngPtr,
                         encoded.pngData.count,
@@ -1323,6 +1385,8 @@ public final class RDPSessionController: ObservableObject {
                     )
                 }
             }
+            self.clipboardMonitor.didSendClientFormatList(ok: sent)
+            self.syncClipboardHealthState()
         }
     }
 
@@ -1358,16 +1422,59 @@ public final class RDPSessionController: ObservableObject {
         }
 
         guard !cEntries.isEmpty else { return }
-        _ = cEntries.withUnsafeBufferPointer { buf in
+        let sent = cEntries.withUnsafeBufferPointer { buf in
             wim_rdp_clipboard_announce_files(session, buf.baseAddress, buf.count)
         }
+        clipboardMonitor.didSendClientFormatList(ok: sent)
+        syncClipboardHealthState()
     }
 
     // MARK: - Private RDP Session Wiring
 
     private func beginRDPSession(usingReconnectCookie: Bool) {
-        teardownRDPSession()
+        pendingTeardownConnectWorkItem?.cancel()
+        pendingTeardownConnectWorkItem = nil
+
+        let hadActiveSession = (rdpSession != nil)
+        sessionGeneration &+= 1
+        let expectedGen = sessionGeneration
+
+        if hadActiveSession {
+            // Wait for the previous FreeRDP session (and its cliprdr SVC) to disconnect cleanly
+            // before opening a new connection to the same Windows session.
+            var launched = false
+            let launchOnce: @MainActor () -> Void = { [weak self] in
+                guard !launched else { return }
+                launched = true
+                guard let self, self.sessionGeneration == expectedGen else { return }
+                self.pendingTeardownConnectWorkItem?.cancel()
+                self.pendingTeardownConnectWorkItem = nil
+                self.launchRDPSession(usingReconnectCookie: usingReconnectCookie, expectedGen: expectedGen)
+            }
+            let timeoutItem = DispatchWorkItem {
+                Task { @MainActor in
+                    launchOnce()
+                }
+            }
+            pendingTeardownConnectWorkItem = timeoutItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: timeoutItem)
+            teardownRDPSession(advanceGeneration: false) {
+                launchOnce()
+            }
+            return
+        }
+
+        teardownRDPSession(advanceGeneration: false)
+        launchRDPSession(usingReconnectCookie: usingReconnectCookie, expectedGen: expectedGen)
+    }
+
+    private func launchRDPSession(usingReconnectCookie: Bool, expectedGen: UInt64) {
+        guard sessionGeneration == expectedGen else { return }
         clipboardReadyReceived = false
+        clipboardStallBannerDismissed = false
+        didLogBackgroundClipboardSkip = false
+        clipboardMonitor.resetForNewSession(clipboardEnabled: profile.clipboardEnabled)
+        syncClipboardHealthState()
         currentSessionId = nil
 
         let trimmedHost = profile.host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1404,8 +1511,6 @@ public final class RDPSessionController: ObservableObject {
             return
         }
 
-        sessionGeneration &+= 1
-        let expectedGen = sessionGeneration
         let proxy = CallbackProxy(controller: self, generation: expectedGen)
         activeCallbackProxy = proxy
 
@@ -1748,6 +1853,16 @@ public final class RDPSessionController: ObservableObject {
                 controller.applyRemoteCursorState(.defaultArrow)
             }
         }
+        callbacks.onClipboardEvent = { userData, eventPtr in
+            guard let userData, let eventPtr else { return }
+            let proxy = Unmanaged<CallbackProxy>.fromOpaque(userData).takeUnretainedValue()
+            let gen = proxy.generation
+            let event = eventPtr.pointee
+            Task { @MainActor in
+                guard let controller = proxy.controller, controller.sessionGeneration == gen else { return }
+                controller.handleClipboardEvent(event)
+            }
+        }
 
         let appSpec = isReconnectAttempt ? nil : launchMode.remoteApp?.normalizedForExecution()
         let railProgram = appSpec?.program ?? ""
@@ -1839,9 +1954,14 @@ public final class RDPSessionController: ObservableObject {
 
     private func teardownRDPSession(
         flushPendingInput: Bool = false,
+        advanceGeneration: Bool = true,
         onComplete: (@MainActor @Sendable () -> Void)? = nil
     ) {
-        sessionGeneration &+= 1
+        if advanceGeneration {
+            sessionGeneration &+= 1
+            pendingTeardownConnectWorkItem?.cancel()
+            pendingTeardownConnectWorkItem = nil
+        }
         cancelPendingFileTransfers()
         stopClipboardPolling()
         resizeDebounceWorkItem?.cancel()
@@ -1852,6 +1972,8 @@ public final class RDPSessionController: ObservableObject {
         wakeConnectWorkItem = nil
         displayControlSupported = false
         clipboardReadyReceived = false
+        clipboardMonitor.didSessionDisconnect()
+        syncClipboardHealthState()
         railReady = false
         railExecError = nil
         railWindows.removeAll()
@@ -1908,7 +2030,12 @@ public final class RDPSessionController: ObservableObject {
         usedReconnectCookieInCurrentAttempt = false
         syncStateFromMachine()
         scheduleAutoDismissForRestoredNotice()
+        clipboardMonitor.didSessionConnect()
+        syncClipboardHealthState()
         startClipboardPollingIfNeeded()
+        if clipboardMonitor.state == .healthy && clipboardMonitor.consumeDeferredOutgoingSync() {
+            syncClipboardFromMacIfNeeded(force: true)
+        }
 
         var updated = profile
         updated.lastConnectedAt = Date()
@@ -1938,6 +2065,11 @@ public final class RDPSessionController: ObservableObject {
         let isIdleTimeout = !isRemoteLogoff && (
             errorName.localizedCaseInsensitiveContains("IDLE_TIMEOUT") || errorCode == 0x00010003
         )
+        let isDisconnectedByOtherConnection = !isRemoteLogoff &&
+            ReconnectStateMachine.isDisconnectedByOtherConnection(
+                errorCode: errorCode,
+                errorName: errorName
+            )
         let effectiveAuthFailure = ReconnectStateMachine.shouldTreatAsAuthFailure(
             isAuthFailure: isAuthFailure,
             failedWithReconnectCookie: failedWithReconnectCookie,
@@ -1952,7 +2084,8 @@ public final class RDPSessionController: ObservableObject {
         if ReconnectStateMachine.shouldClearReconnectCookie(
             isRemoteLogoff: isRemoteLogoff,
             isIdleTimeout: isIdleTimeout,
-            failedWithReconnectCookie: failedWithReconnectCookie
+            failedWithReconnectCookie: failedWithReconnectCookie,
+            isDisconnectedByOtherConnection: isDisconnectedByOtherConnection
         ) {
             hasReconnectCookie = false
             reconnectLogonId = 0
@@ -1962,10 +2095,18 @@ public final class RDPSessionController: ObservableObject {
             currentSessionId = nil
         }
 
-        AppLogger.rdp.info("Session disconnected code=\(errorCode, privacy: .public) name=\(errorName, privacy: .public) logoff=\(isRemoteLogoff, privacy: .public) idle=\(isIdleTimeout, privacy: .public) cookieFailed=\(failedWithReconnectCookie, privacy: .public)")
+        AppLogger.rdp.info("Session disconnected code=\(errorCode, privacy: .public) name=\(errorName, privacy: .public) logoff=\(isRemoteLogoff, privacy: .public) idle=\(isIdleTimeout, privacy: .public) otherConn=\(isDisconnectedByOtherConnection, privacy: .public) cookieFailed=\(failedWithReconnectCookie, privacy: .public)")
 
         if isIdleTimeout && !userInitiatedDisconnect {
             let action = stateMachine.didDisconnectByIdleTimeout()
+            syncStateFromMachine()
+            executeReconnectAction(action)
+            return
+        }
+
+        if isDisconnectedByOtherConnection && !userInitiatedDisconnect {
+            AppLogger.session.notice("Session was taken over by another RDP connection; halting auto-reconnect to avoid session ping-pong")
+            let action = stateMachine.didDisconnectByOtherConnection()
             syncStateFromMachine()
             executeReconnectAction(action)
             return
@@ -2070,10 +2211,16 @@ public final class RDPSessionController: ObservableObject {
 
     private func handleClipboardDataFromWindows(_ utf16Data: Data) {
         guard profile.clipboardEnabled, sessionState.isConnected else { return }
+        guard SessionWindowManager.shared.isDesignatedClipboardOwner(for: profile.id) else {
+            AppLogger.clipboard.info(
+                "Ignored remote clipboard text from background non-active session gen=\(self.sessionGeneration, privacy: .public) bytes=\(utf16Data.count, privacy: .public)"
+            )
+            return
+        }
         guard let decoded = ClipboardTextCodec.decodeFromWindows(utf16Data) else { return }
         cancelPendingFileTransfers()
 
-        AppLogger.clipboard.info("Applied remote clipboard text (bytes=\(utf16Data.count, privacy: .public))")
+        AppLogger.clipboard.info("Applied remote clipboard text gen=\(self.sessionGeneration, privacy: .public) bytes=\(utf16Data.count, privacy: .public)")
         lastInjectedFromWindowsFilePaths = nil
         lastInjectedFromWindowsImageDigest = nil
         lastInjectedFromWindowsText = decoded
@@ -2081,10 +2228,17 @@ public final class RDPSessionController: ObservableObject {
         pb.clearContents()
         pb.setString(decoded, forType: .string)
         lastPasteboardChangeCount = pb.changeCount
+        SessionWindowManager.shared.recordRemoteClipboardWrite(changeCount: pb.changeCount, by: profile.id)
     }
 
     private func handleClipboardImageFromWindows(_ rawData: Data, isPng: Bool) {
         guard profile.clipboardEnabled, sessionState.isConnected else { return }
+        guard SessionWindowManager.shared.isDesignatedClipboardOwner(for: profile.id) else {
+            AppLogger.clipboard.info(
+                "Ignored remote clipboard image from background non-active session gen=\(self.sessionGeneration, privacy: .public) bytes=\(rawData.count, privacy: .public)"
+            )
+            return
+        }
         cancelPendingFileTransfers()
         let expectedGen = sessionGeneration
 
@@ -2107,7 +2261,8 @@ public final class RDPSessionController: ObservableObject {
             guard !Task.isCancelled,
                   self.sessionGeneration == expectedGen,
                   self.profile.clipboardEnabled,
-                  self.sessionState.isConnected else {
+                  self.sessionState.isConnected,
+                  SessionWindowManager.shared.isDesignatedClipboardOwner(for: self.profile.id) else {
                 return
             }
 
@@ -2125,16 +2280,152 @@ public final class RDPSessionController: ObservableObject {
             pb.clearContents()
             pb.writeObjects([item])
             self.lastPasteboardChangeCount = pb.changeCount
+            SessionWindowManager.shared.recordRemoteClipboardWrite(changeCount: pb.changeCount, by: self.profile.id)
 
-            AppLogger.clipboard.info("Applied remote clipboard image (bytes=\(pngData.count, privacy: .public))")
+            AppLogger.clipboard.info("Applied remote clipboard image gen=\(self.sessionGeneration, privacy: .public) bytes=\(pngData.count, privacy: .public)")
             self.showClipboardStatus("已同步远端图片，可在 Mac 粘贴")
         }
     }
 
     private func handleClipboardReady() {
         clipboardReadyReceived = true
-        if profile.clipboardEnabled && sessionState.isConnected {
-            syncClipboardFromMacIfNeeded(force: true)
+        AppLogger.clipboard.info(
+            "Clipboard MonitorReady handled gen=\(self.sessionGeneration, privacy: .public) connected=\(self.sessionState.isConnected, privacy: .public) state=\(self.clipboardMonitor.state.diagnosticName, privacy: .public)"
+        )
+        // Outgoing Mac clipboard sync is intentionally deferred until the initial empty
+        // ClientFormatList receives ServerFormatListResponse (handled in handleClipboardEvent)
+        // so we never send back-to-back unacknowledged FormatList PDUs to Windows rdpclip.exe.
+    }
+
+    private func handleClipboardEvent(_ event: WIMClipboardEvent) {
+        let wasStalled = clipboardMonitor.state.isStalled
+        let gen = sessionGeneration
+
+        switch event.kind {
+        case WIM_CLIP_EVENT_CHANNEL_CONNECTED:
+            AppLogger.clipboard.info("cliprdr channel_connected gen=\(gen, privacy: .public)")
+            clipboardMonitor.didChannelConnected()
+
+        case WIM_CLIP_EVENT_CHANNEL_DISCONNECTED:
+            AppLogger.clipboard.notice("cliprdr channel_disconnected gen=\(gen, privacy: .public)")
+            clipboardReadyReceived = false
+            clipboardMonitor.didChannelDisconnected()
+
+        case WIM_CLIP_EVENT_SERVER_CAPS:
+            AppLogger.clipboard.info(
+                "cliprdr server_caps gen=\(gen, privacy: .public) flags=0x\(String(event.flags, radix: 16), privacy: .public)"
+            )
+
+        case WIM_CLIP_EVENT_MONITOR_READY:
+            AppLogger.clipboard.info(
+                "cliprdr monitor_ready gen=\(gen, privacy: .public) ok=\(event.ok, privacy: .public) seq=\(event.seq, privacy: .public) flags=0x\(String(event.flags, radix: 16), privacy: .public) rc=\(event.rc, privacy: .public)"
+            )
+            if event.ok {
+                clipboardReadyReceived = true
+            }
+            clipboardMonitor.didReceiveMonitorReady(ok: event.ok)
+
+        case WIM_CLIP_EVENT_CLIENT_FORMAT_LIST_SENT:
+            AppLogger.clipboard.info(
+                "cliprdr client_format_list_sent gen=\(gen, privacy: .public) ok=\(event.ok, privacy: .public) seq=\(event.seq, privacy: .public) count=\(event.formatCount, privacy: .public) fmt=0x\(String(event.formatId, radix: 16), privacy: .public) enc=\(event.encoding, privacy: .public) bytes=\(event.byteLength, privacy: .public) rc=\(event.rc, privacy: .public)"
+            )
+
+        case WIM_CLIP_EVENT_SERVER_FORMAT_LIST_RESPONSE:
+            if event.ok {
+                AppLogger.clipboard.info(
+                    "cliprdr server_format_list_response gen=\(gen, privacy: .public) ok=true seq=\(event.seq, privacy: .public) flags=0x\(String(event.flags, radix: 16), privacy: .public)"
+                )
+            } else {
+                AppLogger.clipboard.notice(
+                    "cliprdr server_format_list_response gen=\(gen, privacy: .public) ok=false seq=\(event.seq, privacy: .public) flags=0x\(String(event.flags, radix: 16), privacy: .public)"
+                )
+            }
+            let shouldFlush = clipboardMonitor.didReceiveServerFormatListResponse(ok: event.ok)
+            if clipboardMonitor.state == .healthy {
+                clipboardReadyReceived = true
+            }
+            syncClipboardHealthState()
+            if wasStalled && clipboardMonitor.state == .healthy {
+                clipboardStallBannerDismissed = false
+                AppLogger.clipboard.info("cliprdr recovered gen=\(gen, privacy: .public) via=format_list_response")
+                showClipboardStatus("剪贴板同步已恢复")
+            }
+            if shouldFlush && sessionState.isConnected && profile.clipboardEnabled {
+                syncClipboardFromMacIfNeeded(force: true)
+            }
+            return
+
+        case WIM_CLIP_EVENT_SERVER_FORMAT_LIST_RECEIVED:
+            AppLogger.clipboard.info(
+                "cliprdr server_format_list_received gen=\(gen, privacy: .public) ok=\(event.ok, privacy: .public) count=\(event.formatCount, privacy: .public) selectedFmt=0x\(String(event.formatId, radix: 16), privacy: .public) enc=\(event.encoding, privacy: .public) rc=\(event.rc, privacy: .public)"
+            )
+            clipboardMonitor.didReceiveServerFormatList()
+
+        case WIM_CLIP_EVENT_CLIENT_FORMAT_DATA_REQUEST_SENT:
+            AppLogger.clipboard.info(
+                "cliprdr client_format_data_request_sent gen=\(gen, privacy: .public) ok=\(event.ok, privacy: .public) seq=\(event.seq, privacy: .public) fmt=0x\(String(event.formatId, radix: 16), privacy: .public) enc=\(event.encoding, privacy: .public) rc=\(event.rc, privacy: .public)"
+            )
+            clipboardMonitor.didSendFormatDataRequest(ok: event.ok)
+
+        case WIM_CLIP_EVENT_SERVER_FORMAT_DATA_RESPONSE:
+            if event.ok {
+                AppLogger.clipboard.info(
+                    "cliprdr server_format_data_response gen=\(gen, privacy: .public) ok=true seq=\(event.seq, privacy: .public) fmt=0x\(String(event.formatId, radix: 16), privacy: .public) enc=\(event.encoding, privacy: .public) bytes=\(event.byteLength, privacy: .public)"
+                )
+            } else {
+                AppLogger.clipboard.notice(
+                    "cliprdr server_format_data_response gen=\(gen, privacy: .public) ok=false seq=\(event.seq, privacy: .public) fmt=0x\(String(event.formatId, radix: 16), privacy: .public) enc=\(event.encoding, privacy: .public) flags=0x\(String(event.flags, radix: 16), privacy: .public)"
+                )
+            }
+            clipboardMonitor.didReceiveFormatDataResponse(ok: event.ok)
+
+        case WIM_CLIP_EVENT_SERVER_FORMAT_DATA_REQUEST:
+            AppLogger.clipboard.info(
+                "cliprdr server_format_data_request gen=\(gen, privacy: .public) ok=\(event.ok, privacy: .public) fmt=0x\(String(event.formatId, radix: 16), privacy: .public) bytes=\(event.byteLength, privacy: .public) rc=\(event.rc, privacy: .public)"
+            )
+
+        case WIM_CLIP_EVENT_REINIT_SENT:
+            AppLogger.clipboard.info(
+                "cliprdr reinit_sent gen=\(gen, privacy: .public) ok=\(event.ok, privacy: .public) seq=\(event.seq, privacy: .public) flags=0x\(String(event.flags, radix: 16), privacy: .public) rc=\(event.rc, privacy: .public)"
+            )
+
+        default:
+            break
+        }
+
+        syncClipboardHealthState()
+        if wasStalled && (clipboardMonitor.state == .healthy || clipboardMonitor.state == .awaitingInitialAck) {
+            clipboardStallBannerDismissed = false
+            AppLogger.clipboard.info("cliprdr recovered gen=\(gen, privacy: .public) state=\(self.clipboardMonitor.state.diagnosticName, privacy: .public)")
+            showClipboardStatus("剪贴板同步已恢复")
+        }
+    }
+
+    private func checkClipboardHealthTimeouts() {
+        guard profile.clipboardEnabled, sessionState.isConnected else { return }
+        let action = clipboardMonitor.evaluateTimeouts()
+        switch action {
+        case .none:
+            break
+        case .attemptSoftReinitialize(let reason):
+            AppLogger.clipboard.notice(
+                "cliprdr timeout detected (\(reason.rawValue, privacy: .public)) gen=\(self.sessionGeneration, privacy: .public); attempting soft reinitialize"
+            )
+            let sent = rdpSession.map { wim_rdp_clipboard_reinitialize($0) } ?? false
+            clipboardMonitor.didSendSoftReinitialize(ok: sent, reason: reason)
+            syncClipboardHealthState()
+        case .markStalled(let reason):
+            clipboardStallBannerDismissed = false
+            syncClipboardHealthState()
+            AppLogger.clipboard.error(
+                "cliprdr channel stalled (\(reason.rawValue, privacy: .public)) gen=\(self.sessionGeneration, privacy: .public) channelConnected=\(self.clipboardMonitor.channelConnected, privacy: .public) monitorReady=\(self.clipboardMonitor.monitorReadyReceived, privacy: .public)"
+            )
+        }
+    }
+
+    private func syncClipboardHealthState() {
+        if clipboardHealthState != clipboardMonitor.state {
+            clipboardHealthState = clipboardMonitor.state
         }
     }
 
@@ -2163,6 +2454,12 @@ public final class RDPSessionController: ObservableObject {
 
     private func handleClipboardFilesAnnounced(_ rawEntries: [RemoteClipboardFileEntry]) {
         guard profile.clipboardEnabled, sessionState.isConnected, rdpSession != nil else { return }
+        guard SessionWindowManager.shared.isDesignatedClipboardOwner(for: profile.id) else {
+            AppLogger.clipboard.info(
+                "Ignored remote clipboard file list from background non-active session gen=\(self.sessionGeneration, privacy: .public) count=\(rawEntries.count, privacy: .public)"
+            )
+            return
+        }
 
         cancelPendingFileTransfers()
         let expectedGen = sessionGeneration
@@ -2404,6 +2701,7 @@ public final class RDPSessionController: ObservableObject {
             pb.clearContents()
             pb.writeObjects(topLevelURLs as [NSURL])
             self.lastPasteboardChangeCount = pb.changeCount
+            SessionWindowManager.shared.recordRemoteClipboardWrite(changeCount: pb.changeCount, by: self.profile.id)
 
             self.lastStagingDirectoryURL = stagingDir
             DispatchQueue.global(qos: .utility).async {
@@ -2670,12 +2968,10 @@ public final class RDPSessionController: ObservableObject {
         stopClipboardPolling()
         guard profile.clipboardEnabled, sessionState.isConnected else { return }
         lastPasteboardChangeCount = NSPasteboard.general.changeCount
-        if clipboardReadyReceived {
-            syncClipboardFromMacIfNeeded(force: true)
-        }
         clipboardPollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.syncClipboardFromMacIfNeeded()
+                self?.checkClipboardHealthTimeouts()
             }
         }
     }

@@ -232,6 +232,14 @@ public struct SessionOverlayView: View {
                 .transition(.opacity)
             }
 
+            if let stallReason = controller.clipboardHealthState.stallReason,
+               controller.profile.clipboardEnabled,
+               !controller.clipboardStallBannerDismissed {
+                clipboardStallBanner(reason: stallReason)
+                    .padding(.horizontal, 16)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
             if let notice {
                 noticeBanner(for: notice)
                     .padding(.horizontal, 16)
@@ -241,6 +249,7 @@ public struct SessionOverlayView: View {
             Spacer()
         }
         .animation(.easeOut(duration: 0.2), value: notice)
+        .animation(.easeOut(duration: 0.2), value: controller.clipboardHealthState)
         .animation(.easeOut(duration: 0.22), value: uiState.showFullScreenExitHint)
     }
 
@@ -332,6 +341,52 @@ public struct SessionOverlayView: View {
         .onHover { hovering in
             uiState.setFullScreenHintHovering(hovering)
         }
+    }
+
+    private func clipboardStallBanner(reason: ClipboardStallReason) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text(reason.userFacingSummary)
+                    .font(.callout.weight(.medium))
+                Spacer(minLength: 8)
+                Button("重试同步") {
+                    controller.reinitializeClipboardChannel()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Button("重新连接") {
+                    controller.reconnectNow()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                Button {
+                    controller.dismissClipboardStallBanner()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("暂时隐藏此提示")
+            }
+
+            Text("如重连后仍无法同步，请在 Windows 中重启 rdpclip.exe：taskkill /f /im rdpclip.exe && start rdpclip.exe")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: 640)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.28), lineWidth: 0.75)
+        )
+        .background(interactiveRectReporter)
+        .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
     }
 
     private func pillBadge(icon: String, text: String) -> some View {
