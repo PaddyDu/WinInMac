@@ -199,23 +199,51 @@ final class ClipboardChannelMonitorTests: XCTestCase {
                 lastActiveClipboardProfileID: lanID
             )
         )
+    }
 
-        // Cross-session write detection prevents echo loops.
-        XCTAssertTrue(
-            ClipboardPasteboardCoordinator.isChangeOwnedByAnotherSession(
-                pasteboardChangeCount: 42,
-                profileID: tailscaleID,
-                lastRemoteWriteChangeCount: 42,
-                lastRemoteWriteProfileID: lanID
-            )
+    func testEarlyMonitorReadyAndAckBeforeSessionConnectPreservesDeferredInitialSync() {
+        let monitor = ClipboardChannelMonitor()
+        let t0 = Date(timeIntervalSince1970: 6000)
+
+        monitor.resetForNewSession(clipboardEnabled: true)
+        monitor.didChannelConnected()
+        monitor.didReceiveMonitorReady(ok: true, now: t0)
+
+        // ACK arrives on MainActor before onConnected finishes dispatching.
+        let flushedEarly = monitor.didReceiveServerFormatListResponse(ok: true)
+        XCTAssertFalse(flushedEarly)
+        XCTAssertEqual(monitor.state, .healthy)
+        XCTAssertTrue(monitor.hasDeferredOutgoingSync)
+
+        // Once onConnected fires, deferred sync is preserved and ready to flush.
+        monitor.didSessionConnect(now: t0.addingTimeInterval(0.05))
+        XCTAssertEqual(monitor.state, .healthy)
+        XCTAssertTrue(monitor.canSendClientFormatListImmediately)
+        XCTAssertTrue(monitor.consumeDeferredOutgoingSync())
+    }
+
+    func testSoftReinitRecoveryWithoutPriorMonitorReadyReEnablesImmediateFormatListSending() {
+        let monitor = ClipboardChannelMonitor(
+            timeouts: .init(monitorReady: 8, formatListResponse: 5, formatDataResponse: 8, softRecovery: 4)
         )
-        XCTAssertFalse(
-            ClipboardPasteboardCoordinator.isChangeOwnedByAnotherSession(
-                pasteboardChangeCount: 42,
-                profileID: lanID,
-                lastRemoteWriteChangeCount: 42,
-                lastRemoteWriteProfileID: lanID
-            )
+        let t0 = Date(timeIntervalSince1970: 7000)
+
+        monitor.resetForNewSession(clipboardEnabled: true)
+        monitor.didSessionConnect(now: t0)
+        monitor.didChannelConnected()
+
+        XCTAssertEqual(
+            monitor.evaluateTimeouts(now: t0.addingTimeInterval(8.0)),
+            .attemptSoftReinitialize(.monitorReadyTimeout)
         )
+        monitor.didSendSoftReinitialize(ok: true, reason: .monitorReadyTimeout, now: t0.addingTimeInterval(8.0))
+        XCTAssertEqual(monitor.state, .recovering)
+
+        // Server answers the soft-reinit ClientFormatList even though MonitorReady never arrived.
+        let shouldFlush = monitor.didReceiveServerFormatListResponse(ok: true)
+        XCTAssertTrue(shouldFlush)
+        XCTAssertEqual(monitor.state, .healthy)
+        XCTAssertTrue(monitor.monitorReadyReceived)
+        XCTAssertTrue(monitor.canSendClientFormatListImmediately)
     }
 }

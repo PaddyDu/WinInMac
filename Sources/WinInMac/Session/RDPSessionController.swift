@@ -2228,7 +2228,7 @@ public final class RDPSessionController: ObservableObject {
         pb.clearContents()
         pb.setString(decoded, forType: .string)
         lastPasteboardChangeCount = pb.changeCount
-        SessionWindowManager.shared.recordRemoteClipboardWrite(changeCount: pb.changeCount, by: profile.id)
+        SessionWindowManager.shared.recordRemoteClipboardWrite(by: profile.id)
     }
 
     private func handleClipboardImageFromWindows(_ rawData: Data, isPng: Bool) {
@@ -2280,7 +2280,7 @@ public final class RDPSessionController: ObservableObject {
             pb.clearContents()
             pb.writeObjects([item])
             self.lastPasteboardChangeCount = pb.changeCount
-            SessionWindowManager.shared.recordRemoteClipboardWrite(changeCount: pb.changeCount, by: self.profile.id)
+            SessionWindowManager.shared.recordRemoteClipboardWrite(by: self.profile.id)
 
             AppLogger.clipboard.info("Applied remote clipboard image gen=\(self.sessionGeneration, privacy: .public) bytes=\(pngData.count, privacy: .public)")
             self.showClipboardStatus("已同步远端图片，可在 Mac 粘贴")
@@ -2678,7 +2678,9 @@ public final class RDPSessionController: ObservableObject {
                 }
             }
 
-            guard !Task.isCancelled, self.sessionGeneration == expectedGen else {
+            guard !Task.isCancelled,
+                  self.sessionGeneration == expectedGen,
+                  SessionWindowManager.shared.isDesignatedClipboardOwner(for: self.profile.id) else {
                 let dirToRemove = stagingDir
                 clipboardFileIOQueue.async { try? FileManager.default.removeItem(at: dirToRemove) }
                 return
@@ -2701,7 +2703,7 @@ public final class RDPSessionController: ObservableObject {
             pb.clearContents()
             pb.writeObjects(topLevelURLs as [NSURL])
             self.lastPasteboardChangeCount = pb.changeCount
-            SessionWindowManager.shared.recordRemoteClipboardWrite(changeCount: pb.changeCount, by: self.profile.id)
+            SessionWindowManager.shared.recordRemoteClipboardWrite(by: self.profile.id)
 
             self.lastStagingDirectoryURL = stagingDir
             DispatchQueue.global(qos: .utility).async {

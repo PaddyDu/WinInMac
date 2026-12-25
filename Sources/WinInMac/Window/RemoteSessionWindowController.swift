@@ -171,8 +171,6 @@ public final class SessionWindowManager: ObservableObject {
     @Published public private(set) var thumbnailRevision: Int = 0
     @Published public private(set) var focusedProfileID: UUID?
     private var lastActiveClipboardProfileID: UUID?
-    private var lastRemoteClipboardWriteChangeCount: Int?
-    private var lastRemoteClipboardWriteProfileID: UUID?
     private var stateCancellables: [UUID: AnyCancellable] = [:]
     private var changeCancellables: [UUID: AnyCancellable] = [:]
 
@@ -702,19 +700,8 @@ public final class SessionWindowManager: ObservableObject {
         )
     }
 
-    public func recordRemoteClipboardWrite(changeCount: Int, by profileID: UUID) {
-        lastRemoteClipboardWriteChangeCount = changeCount
-        lastRemoteClipboardWriteProfileID = profileID
+    public func recordRemoteClipboardWrite(by profileID: UUID) {
         lastActiveClipboardProfileID = profileID
-    }
-
-    public func isPasteboardChangeOwnedByAnotherSession(_ changeCount: Int, for profileID: UUID) -> Bool {
-        ClipboardPasteboardCoordinator.isChangeOwnedByAnotherSession(
-            pasteboardChangeCount: changeCount,
-            profileID: profileID,
-            lastRemoteWriteChangeCount: lastRemoteClipboardWriteChangeCount,
-            lastRemoteWriteProfileID: lastRemoteClipboardWriteProfileID
-        )
     }
 
     public func syncUpdatedProfile(_ updated: ConnectionProfile, updatedPassword: String? = nil) {
@@ -1022,10 +1009,6 @@ public final class SessionWindowManager: ObservableObject {
         clearFocusIfMatching(profileID: profileID)
         if lastActiveClipboardProfileID == profileID {
             lastActiveClipboardProfileID = nil
-        }
-        if lastRemoteClipboardWriteProfileID == profileID {
-            lastRemoteClipboardWriteProfileID = nil
-            lastRemoteClipboardWriteChangeCount = nil
         }
     }
 

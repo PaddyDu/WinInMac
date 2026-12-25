@@ -250,16 +250,11 @@ public final class ClipboardChannelMonitor {
         recoveringSince = nil
         recoveringReason = nil
         guard isEnabled else { return false }
-        if ok {
+        if ok || state == .awaitingInitialAck || state == .recovering {
+            // Receiving a response proves the remote clipboard channel is alive and answering.
+            monitorReadyReceived = true
             state = .healthy
-            if hasDeferredOutgoingSync {
-                hasDeferredOutgoingSync = false
-                return true
-            }
-        } else if state == .awaitingInitialAck || state == .recovering {
-            // Even a FAIL response proves the remote clipboard channel is alive and answering.
-            state = .healthy
-            if hasDeferredOutgoingSync {
+            if isConnected && hasDeferredOutgoingSync {
                 hasDeferredOutgoingSync = false
                 return true
             }
@@ -273,6 +268,7 @@ public final class ClipboardChannelMonitor {
             state == .stalled(.formatListResponseTimeout) ||
             state == .stalled(.formatDataResponseTimeout) ||
             state == .recovering {
+            monitorReadyReceived = true
             recoveringSince = nil
             recoveringReason = nil
             state = .healthy
@@ -294,6 +290,7 @@ public final class ClipboardChannelMonitor {
         inFlightFormatDataAt = (pendingFormatDataRequests > 0) ? now : nil
         guard isEnabled else { return }
         if ok && (state.isStalled || state == .recovering) {
+            monitorReadyReceived = true
             recoveringSince = nil
             recoveringReason = nil
             state = .healthy
@@ -402,20 +399,5 @@ public enum ClipboardPasteboardCoordinator {
             return lastActiveClipboardProfileID == profileID
         }
         return false
-    }
-
-    /// Returns true if a pasteboard changeCount was written by another open WinInMac session
-    /// from remote Windows clipboard data, preventing cross-session clipboard echo loops.
-    public static func isChangeOwnedByAnotherSession(
-        pasteboardChangeCount: Int,
-        profileID: UUID,
-        lastRemoteWriteChangeCount: Int?,
-        lastRemoteWriteProfileID: UUID?
-    ) -> Bool {
-        guard let lastRemoteWriteChangeCount,
-              let lastRemoteWriteProfileID else {
-            return false
-        }
-        return pasteboardChangeCount == lastRemoteWriteChangeCount && lastRemoteWriteProfileID != profileID
     }
 }
