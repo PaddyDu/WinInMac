@@ -237,7 +237,6 @@ flowchart LR
 ## 致谢
 
 - 感谢 [FreeRDP 3](https://www.freerdp.com/) 提供的底层 RDP、`MS-RDPEDISP`、`MS-RDPERP`（RemoteApp）、`cliprdr`、`rdpsnd` 与 `rdpdr` 协议支持。
-- 感谢 [LINUX DO](https://linux.do) 社区 —— 新的理想型社区，提供优质的开源交流氛围与展示平台；本项目认可并支持 LINUX DO 社区的开源分享精神。
 - 欢迎前往 [LINUX DO 社区原帖](https://linux.do/t/topic/3307451) 交流使用心得与反馈建议。
 
 ## 开源许可

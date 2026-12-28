@@ -237,7 +237,6 @@ flowchart LR
 ## Acknowledgements
 
 - Powered by [FreeRDP 3](https://www.freerdp.com/) for core RDP, `MS-RDPEDISP`, `MS-RDPERP` (RemoteApp), `cliprdr`, `rdpsnd`, and `rdpdr` protocol support.
-- Special thanks to the [LINUX DO](https://linux.do) community — *the new ideal community* — for open-source inspiration, technical discussions, and a welcoming space for developers.
 - Join the discussion and share feedback on the [LINUX DO community thread](https://linux.do/t/topic/3307451).
 
 ## License
