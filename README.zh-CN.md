@@ -13,10 +13,11 @@
 [![Platform: Apple Silicon](https://img.shields.io/badge/Platform-Apple%20Silicon%20(arm64)-black.svg)](#系统要求)
 [![macOS 14.0+](https://img.shields.io/badge/macOS-14.0%20Sonoma%2B-0A84FF.svg)](#系统要求)
 [![Built with Swift + Metal + FreeRDP 3](https://img.shields.io/badge/Engine-SwiftUI%20%2B%20Metal%20%2B%20FreeRDP%203-2E8B57.svg)](#架构概览)
+[![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1D2535.svg)](https://linux.do/t/topic/3307451)
 
 [English](README.md) | **简体中文**
 
-[下载与快速上手](#下载与快速上手) · [为什么选 WinInMac](#为什么选择-wininmac) · [AI Agent 命令行](#面向-ai-agent-的-wininmac-cli--local-ipc) · [核心特性](#核心特性) · [快捷键](#快捷键与手势速查) · [源码构建](#从源码构建开发者)
+[下载与快速上手](#下载与快速上手) · [为什么选 WinInMac](#为什么选择-wininmac) · [AI Agent 命令行](#面向-ai-agent-的-wininmac-cli--local-ipc) · [核心特性](#核心特性) · [适用边界](#适用边界) · [快捷键](#快捷键与手势速查) · [源码构建](#从源码构建开发者)
 
 </div>
 
@@ -107,21 +108,29 @@ wininmac input "办公室台式机" type "你好 WinInMac" --headless
 - **贴合 Mac 肌肉记忆的快捷键映射**：支持将常用 `⌘` 与 `⌥` 组合键自动映射为 Windows 习惯按键（可按连接单独开关），同时保留系统快捷键透传给 macOS。
 - **触控板与多键鼠标增强**：高精度双指平滑滚动、**触控板双指捏合缩放**（`magnify` → `Ctrl+滚轮`）、鼠标**前进 / 后退侧键**透传、窗口切入自动同步 **Caps Lock** 状态，以及失焦/休眠/断线时自动释放全部修饰键防止卡键。
 
-### 声音透传、Mac 文件夹共享、双向剪贴板与拖放传输
+### 声音透传、Mac 文件夹共享、抗停滞双向剪贴板与拖放传输
 - **Windows 声音播放到 Mac**：通过 FreeRDP `rdpsnd`（`sys:mac`）将远端 Windows 音频直接输出至 macOS 音频设备（默认开启，可按主机关闭）。
 - **Mac 文件夹共享（`rdpdr`）**：可在连接设置中选择共享 **下载（Downloads）**、**桌面（Desktop）** 或任意自定义文件夹，直接在 Windows 资源管理器中访问 Mac 文件。
-- **全格式双向剪贴板**：支持 UTF-16LE 纯文本（自动互转 `\n` ↔ `\r\n`）、`PNG` / `CF_DIB` 图片与截图（上限 32 MB）、文件与文件夹复制粘贴（`FileGroupDescriptorW` / `FILECONTENTS`，单次上限 512 MB），可按连接随时开关。
+- **全格式双向剪贴板与停滞自愈**：支持 UTF-16LE 纯文本（自动互转 `\n` ↔ `\r\n`）、`PNG` / `CF_DIB` 图片与截图（上限 32 MB）、文件与文件夹复制粘贴（`FileGroupDescriptorW` / `FILECONTENTS`，单次上限 512 MB），可按连接随时开关。内置 `ClipboardChannelMonitor` 监控 `cliprdr` 握手与传输停滞，首次超时自动软重初始化，仍异常时弹出非阻断恢复提示条；多窗口并行时按当前聚焦窗口协调 macOS 剪贴板归属，避免后台会话互相抢占。
 - **Finder 文件直接拖放**：将 Mac 访达中的文件或文件夹直接拖入 WinInMac 桌面或 RemoteApp 窗口并松开，即可自动完成发布、焦点点击与粘贴传输。
 
-### 无缝模式切换与诚实的断线恢复
-- **紧凑桌面工具栏与控制中心**：完整桌面窗口右上角提供紧凑型 Mac 工具栏（一键切到独立应用窗口、快捷键/剪贴板开关、组合键发送菜单、适应分辨率）；控制中心清晰区分当前会话模式（桌面 / 独立窗口），一键切换或断线重连。
-- **诚实的恢复机制**：关闭会话窗口默认仅断开连接，不注销 Windows；支持合盖唤醒、网络切换自动有界指数退避重连，并明确区分**「已恢复原会话」**与**「远端已注销或重启，无法恢复原会话」**。
+### 沉浸全屏、无缝模式切换与诚实的断线恢复
+- **沉浸全屏与紧凑桌面工具栏**：全屏模式下自动隐藏顶部菜单栏、Dock 与工具栏（`autoHideMenuBar` / `autoHideDock` / `autoHideToolbar`），移至屏幕顶部按需唤出；窗口模式右上角提供紧凑型工具栏（一键切到独立应用窗口、快捷键/剪贴板开关、组合键发送菜单、适应分辨率）。
+- **诚实的恢复机制与旧会话隔离**：关闭会话窗口默认仅断开连接，不注销 Windows；支持合盖唤醒、网络切换自动有界指数退避重连，并明确区分**「已恢复原会话」**与**「远端已注销或重启，无法恢复原会话」**；若检测到当前会话已被另一连接接管（`DISCONNECTED_BY_OTHER_CONNECTION`），立即停止自动重连并清除旧 cookie，防止新旧窗口反复抢占会话。
 
 ### 安全与隐私优先
 - 强制要求 **NLA + TLS** 握手（禁用不安全的旧版 RDP 加密）。
 - 严格遵循 **TOFU SHA-256** 证书核验，首次信任与指纹变更均弹出明显对比警告，绝不静默放行。
 - 默认不保存密码；启用后安全存入 macOS 钥匙串（`KeychainStore`），删除连接时支持同步清除。
-- 日志绝不记录密码、凭据或剪贴板明文。
+- 零遥测、无强制账号登录，日志绝不记录密码、凭据或剪贴板明文。
+
+---
+
+## 适用边界
+
+WinInMac 聚焦于 **Apple Silicon Mac 通过局域网或 VPN 直连个人/办公 Windows 10/11 Pro 与 Windows Server** 时的流畅度、融合窗口、Mac 键鼠人体工学与 AI CLI 自动化。
+
+如果你的工作流依赖 **RD Gateway、Azure Virtual Desktop / Windows 365 / Dev Box 订阅源、多显示器拼接，或 USB / 打印机 / 麦克风重定向**，微软官方 Windows App 目前覆盖更完整，建议按实际需求搭配使用。
 
 ---
 
@@ -173,7 +182,7 @@ Start-Process reg -Verb RunAs -ArgumentList 'add "HKLM\SOFTWARE\Microsoft\Window
 brew install cmake ninja xcodegen
 ```
 
-2. 编译兼容 macOS 14.0+ 的独立 OpenSSL 与 FreeRDP 3 依赖、生成 Xcode 工程并运行全部 132 项单元测试：
+2. 编译兼容 macOS 14.0+ 的独立 OpenSSL 与 FreeRDP 3 依赖、生成 Xcode 工程并运行全部 143 项单元测试：
 
 ```bash
 bash scripts/build-deps.sh
@@ -220,7 +229,7 @@ flowchart LR
 | [`Sources/WinInMac/Window/`](Sources/WinInMac/Window) | `SessionWindowManager`、`RemoteSessionWindowController`（工具栏与窗口位置记忆）、`RailSessionCoordinator`、菜单栏状态控制与 `DockProxyManager` |
 | [`Sources/WinInMac/UI/`](Sources/WinInMac/UI) | 控制中心、连接编辑页（含共享文件夹、音频与主机独立 SSH 端口/密钥设置）、三步引导式 `AIToolsSheet`、`⌘⇧N` 快速启动器、密码/证书/更新弹窗 |
 | [`Sources/WinInMacAppProxy/`](Sources/WinInMacAppProxy) | 零 Homebrew 依赖的轻量 Dock 代理进程（嵌入 `Contents/Helpers/WinInMacAppProxy`） |
-| [`Tests/WinInMacTests/`](Tests/WinInMacTests) | 覆盖快捷键、扫描码、光标、坐标映射、RAIL 与 Dock 图标、剪贴板、重连状态机、钥匙串与证书信任、PowerShell 编码与 CLI/IPC/SSH 安全的 132 项单元测试 |
+| [`Tests/WinInMacTests/`](Tests/WinInMacTests) | 覆盖快捷键、扫描码、光标、坐标映射、RAIL 与 Dock 图标、剪贴板编解码与停滞监控、全屏激活策略、重连状态机、钥匙串与证书信任、PowerShell 编码与 CLI/IPC/SSH 安全的 143 项单元测试 |
 | [`docs/AI-CLI-Guide.md`](docs/AI-CLI-Guide.md) | 面向 AI Agent 与自动化运维的 CLI 使用与安全细则文档 |
 
 ---

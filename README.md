@@ -13,10 +13,11 @@
 [![Platform: Apple Silicon](https://img.shields.io/badge/Platform-Apple%20Silicon%20(arm64)-black.svg)](#requirements)
 [![macOS 14.0+](https://img.shields.io/badge/macOS-14.0%20Sonoma%2B-0A84FF.svg)](#requirements)
 [![Built with Swift + Metal + FreeRDP 3](https://img.shields.io/badge/Engine-SwiftUI%20%2B%20Metal%20%2B%20FreeRDP%203-2E8B57.svg)](#architecture)
+[![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-1D2535.svg)](https://linux.do/t/topic/3307451)
 
 **English** | [简体中文](README.zh-CN.md)
 
-[Download](#download--quick-start) · [Why WinInMac](#why-wininmac) · [AI Agent CLI](#ai-agent-ready-wininmac-cli--local-ipc) · [Features](#highlights) · [Shortcuts](#shortcuts--gestures) · [Build](#build-from-source)
+[Download](#download--quick-start) · [Why WinInMac](#why-wininmac) · [AI Agent CLI](#ai-agent-ready-wininmac-cli--local-ipc) · [Features](#highlights) · [Scope & Boundaries](#scope--boundaries) · [Shortcuts](#shortcuts--gestures) · [Build](#build-from-source)
 
 </div>
 
@@ -107,21 +108,29 @@ See the full reference in [AI & CLI Guide](docs/AI-CLI-Guide.md).
 - **Comprehensive Mac-to-Windows Shortcut Mapping**: Maps everyday macOS `⌘` and `⌥` muscle memory to Windows equivalents (toggleable per connection) while passing macOS system shortcuts cleanly to macOS.
 - **Trackpad & Multi-Button Mouse**: Smooth high-precision trackpad scrolling, **pinch-to-zoom** (`magnify` → `Ctrl+Wheel`), extended mouse **Back / Forward** side buttons, **Caps Lock synchronization** on window focus, and automatic modifier/key release on blur, sleep, or disconnect.
 
-### Audio, Shared Folders, Clipboard & Finder Drag-and-Drop
+### Audio, Shared Folders, Self-Healing Clipboard & Finder Drag-and-Drop
 - **Windows Audio Playback**: Streams Windows audio natively to macOS CoreAudio via `rdpsnd` (`sys:mac`, toggleable per connection).
 - **Shared Mac Folders (`rdpdr`)**: Optionally share **Downloads**, **Desktop**, or any custom Mac folder directly into Windows Explorer as a mapped drive.
-- **Bidirectional Clipboard (Text, Images & Files)**: UTF-16LE plain text with `\n` ↔ `\r\n` conversion, `PNG` / `CF_DIB` images (up to 32 MB), and file/folder copy-paste (`FileGroupDescriptorW` / `FILECONTENTS`, up to 512 MB), toggleable per connection.
+- **Bidirectional Clipboard with Stall Recovery (Text, Images & Files)**: UTF-16LE plain text with `\n` ↔ `\r\n` conversion, `PNG` / `CF_DIB` images (up to 32 MB), and file/folder copy-paste (`FileGroupDescriptorW` / `FILECONTENTS`, up to 512 MB), toggleable per connection. Includes `ClipboardChannelMonitor` to detect stalled `cliprdr` handshakes/transfers, attempt protocol-level soft reinitialization, surface a non-blocking recovery banner when needed, and coordinate macOS pasteboard ownership across multiple open sessions.
 - **Finder Drag & Drop**: Drag files from Finder directly onto a Desktop or RemoteApp window to stage, focus, and paste them into Windows.
 
-### Seamless Mode Switching & Honest Session Recovery
-- **Compact Desktop Toolbar & Control Center**: Switch between **Full Desktop** and **RemoteApp** windows with clean window teardown, in-memory session handoff, special-key actions (`Ctrl+Alt+Del`, `Win`, `Alt+Tab`, `Alt+F4`, `PrintScreen`), and one-click fit-to-window resolution.
-- **Honest Reconnect State Machine**: Closing a window disconnects without logging off Windows. Handles sleep/wake and transient network drops with bounded exponential backoff, clearly distinguishing **restored original session** from **remote logoff/restart**.
+### Immersive Full Screen, Mode Switching & Honest Session Recovery
+- **Immersive Full Screen & Compact Toolbar**: Native full-screen mode automatically hides the macOS menu bar, Dock, and window toolbar (`autoHideMenuBar`, `autoHideDock`, `autoHideToolbar`). In windowed mode, the compact toolbar provides one-click switching between **Full Desktop** and **RemoteApp**, special-key actions (`Ctrl+Alt+Del`, `Win`, `Alt+Tab`, `Alt+F4`, `PrintScreen`), and fit-to-window resolution.
+- **Honest Reconnect & Stale-Session Isolation**: Closing a window disconnects without logging off Windows. Handles sleep/wake and transient network drops with bounded exponential backoff, clearly distinguishing **restored original session** from **remote logoff/restart**. Detects `DISCONNECTED_BY_OTHER_CONNECTION` to stop automatic reconnects and clear stale cookies immediately so multiple profiles targeting the same host never ping-pong the session.
 
 ### Security & Privacy by Design
 - Requires **NLA + TLS** (legacy RDP security is disabled).
 - Strict **TOFU SHA-256** certificate verification with explicit mismatch alerts — never silently bypassed.
 - Passwords default to **never saved**; opt-in storage uses the macOS Keychain (`KeychainStore`) and can be purged upon profile deletion.
-- Zero logging of passwords, credentials, or clipboard plaintext.
+- Zero telemetry, no mandatory account sign-in, and zero logging of passwords, credentials, or clipboard plaintext.
+
+---
+
+## Scope & Boundaries
+
+WinInMac is built specifically for **Apple Silicon Macs connecting directly over LAN or VPN to Windows 10/11 Pro and Windows Server** with low overhead, Coherence-style RemoteApp windows, Mac input ergonomics, and AI CLI automation.
+
+If your workflow depends on **RD Gateway, Azure Virtual Desktop / Windows 365 / Dev Box feeds, multi-monitor spanning, or USB / printer / microphone redirection**, Microsoft's official Windows App currently offers broader coverage for those enterprise scenarios.
 
 ---
 
@@ -173,7 +182,7 @@ Start-Process reg -Verb RunAs -ArgumentList 'add "HKLM\SOFTWARE\Microsoft\Window
 brew install cmake ninja xcodegen
 ```
 
-2. Build the self-contained macOS 14.0+ OpenSSL & FreeRDP 3 dependencies, generate the Xcode project, and run all 132 unit tests:
+2. Build the self-contained macOS 14.0+ OpenSSL & FreeRDP 3 dependencies, generate the Xcode project, and run all 143 unit tests:
 
 ```bash
 bash scripts/build-deps.sh
@@ -220,7 +229,7 @@ flowchart LR
 | [`Sources/WinInMac/Window/`](Sources/WinInMac/Window) | `SessionWindowManager`, `RemoteSessionWindowController` toolbar & frame persistence, `RailSessionCoordinator`, menu bar status item, `DockProxyManager` |
 | [`Sources/WinInMac/UI/`](Sources/WinInMac/UI) | Control Center cards, Connection Editor (RDP + per-host SSH port/key settings), 3-step `AIToolsSheet`, Spotlight Quick Launcher (`⌘⇧N`), Password/Certificate/Update sheets |
 | [`Sources/WinInMacAppProxy/`](Sources/WinInMacAppProxy) | Lightweight standalone Dock proxy helper (`Contents/Helpers/WinInMacAppProxy`, zero Homebrew dependencies) |
-| [`Tests/WinInMacTests/`](Tests/WinInMacTests) | 132 unit tests covering shortcuts, scancodes, cursors, coordinates, RAIL/Dock icons, clipboard codecs/safety, reconnect state machine, Keychain/TOFU trust, PowerShell encoding, CLI/IPC/SSH security |
+| [`Tests/WinInMacTests/`](Tests/WinInMacTests) | 143 unit tests covering shortcuts, scancodes, cursors, coordinates, RAIL/Dock icons, clipboard codecs/stall monitoring, full-screen activation, reconnect state machine, Keychain/TOFU trust, PowerShell encoding, CLI/IPC/SSH security |
 | [`docs/AI-CLI-Guide.md`](docs/AI-CLI-Guide.md) | Detailed AI Agent & CLI usage and security guide |
 
 ---
