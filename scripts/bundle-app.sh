@@ -210,6 +210,23 @@ if ! otool -l "$BIN_PATH" | grep -A2 'cmd LC_RPATH' | grep -q '@executable_path/
   exit 1
 fi
 
+SEEN_UUID_FILE="$(mktemp)"
+trap 'rm -f "$SEEN_UUID_FILE"' EXIT
+for lib in "$FRAMEWORKS_DIR"/*.dylib; do
+  [[ -e "$lib" ]] || continue
+  lib_name="$(basename "$lib")"
+  lib_uuid="$(otool -l "$lib" | awk '/cmd LC_UUID/{found=1; next} found && /uuid/{print $2; exit}')"
+  if [[ -n "$lib_uuid" ]]; then
+    if existing="$(awk -v u="$lib_uuid" '$1 == u {print $2; exit}' "$SEEN_UUID_FILE")" && [[ -n "$existing" ]]; then
+      echo "Error: duplicate bundled dylib UUID $lib_uuid ($existing and $lib_name)" >&2
+      exit 1
+    fi
+    printf '%s %s\n' "$lib_uuid" "$lib_name" >> "$SEEN_UUID_FILE"
+  fi
+done
+rm -f "$SEEN_UUID_FILE"
+trap - EXIT
+
 while IFS= read -r res_file; do
   if file -b "$res_file" | grep -q "Mach-O"; then
     echo "Error: unexpected Mach-O binary in Contents/Resources: $res_file" >&2

@@ -573,6 +573,13 @@ public final class AppUpdateManager: ObservableObject {
                 }.value
                 try Task.checkCancellation()
 
+                // Remove the downloaded DMG eagerly before terminating so NSApp.terminate / exit(0)
+                // does not bypass the Task defer block and leave a ~7 MB file in $TMPDIR.
+                if let dmg = downloadedDMG {
+                    try? FileManager.default.removeItem(at: dmg)
+                    downloadedDMG = nil
+                }
+
                 self.state = .installing(release: release, stage: "正在替换并重启 WinInMac…")
                 SessionWindowManager.shared.disconnectAllSessionsForUpdate()
 
@@ -721,9 +728,19 @@ public final class AppUpdateManager: ObservableObject {
             },
             dismissAttachedSheets: {
                 for window in NSApp.windows {
-                    if let sheet = window.attachedSheet {
-                        window.endSheet(sheet)
+                    var currentParent = window
+                    var sheets: [(parent: NSWindow, sheet: NSWindow)] = []
+                    while let sheet = currentParent.attachedSheet {
+                        sheets.append((parent: currentParent, sheet: sheet))
+                        currentParent = sheet
                     }
+                    for pair in sheets.reversed() {
+                        pair.parent.endSheet(pair.sheet)
+                        pair.sheet.orderOut(nil)
+                    }
+                }
+                if NSApp.modalWindow != nil {
+                    NSApp.abortModal()
                 }
             },
             requestGracefulTerminate: {
@@ -740,13 +757,13 @@ public final class AppUpdateManager: ObservableObject {
         stopIPC: () -> Void,
         dismissAttachedSheets: () -> Void,
         requestGracefulTerminate: () -> Void,
-        forceExit: @escaping @MainActor () -> Void,
+        forceExit: @escaping @Sendable () -> Void,
         fallbackDelay: TimeInterval = 1.0
     ) {
         stopIPC()
         dismissAttachedSheets()
         requestGracefulTerminate()
-        DispatchQueue.main.asyncAfter(deadline: .now() + fallbackDelay) {
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + fallbackDelay) {
             forceExit()
         }
     }
@@ -757,13 +774,20 @@ public final class AppUpdateManager: ObservableObject {
         targetAppURL: URL,
         workRoot: URL
     ) throws {
+        let logURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/WinInMac-updater.log")
         let script = """
         trap '' HUP
         OLD_PID="$1"
         STAGED_APP="$2"
         TARGET_APP="$3"
         WORK_ROOT="$4"
+        LOG_FILE="$5"
         BACKUP_APP="${TARGET_APP}.wim-backup"
+
+        mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+        exec >"$LOG_FILE" 2>&1 || true
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] WinInMac updater started (oldPID=$OLD_PID, target=$TARGET_APP)"
 
         i=0
         while kill -0 "$OLD_PID" 2>/dev/null && [ $i -lt 150 ]; do
@@ -772,6 +796,7 @@ public final class AppUpdateManager: ObservableObject {
         done
 
         if kill -0 "$OLD_PID" 2>/dev/null; then
+          echo "Error: old process $OLD_PID did not exit within timeout"
           rm -rf "$WORK_ROOT"
           exit 1
         fi
@@ -779,6 +804,7 @@ public final class AppUpdateManager: ObservableObject {
         rm -rf "$BACKUP_APP"
         if [ -e "$TARGET_APP" ]; then
           if ! mv "$TARGET_APP" "$BACKUP_APP"; then
+            echo "Error: failed to move existing app to backup"
             rm -rf "$WORK_ROOT"
             exit 1
           fi
@@ -788,9 +814,11 @@ public final class AppUpdateManager: ObservableObject {
           rm -rf "$BACKUP_APP"
           /usr/bin/xattr -cr "$TARGET_APP" 2>/dev/null || true
           rm -rf "$WORK_ROOT"
+          echo "Replaced app successfully; relaunching..."
           /usr/bin/open -n "$TARGET_APP"
           exit 0
         else
+          echo "Error: ditto failed; rolling back backup"
           if [ -e "$BACKUP_APP" ] && [ ! -e "$TARGET_APP" ]; then
             mv "$BACKUP_APP" "$TARGET_APP"
           fi
@@ -808,7 +836,8 @@ public final class AppUpdateManager: ObservableObject {
             String(oldPID),
             stagedAppURL.path,
             targetAppURL.path,
-            workRoot.path
+            workRoot.path,
+            logURL.path
         ]
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice

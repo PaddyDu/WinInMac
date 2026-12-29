@@ -174,23 +174,41 @@ final class AppUpdateManagerTests: XCTestCase {
     }
 
     @MainActor
-    func testPerformUpdateTerminationDismissesSheetsAndSchedulesFallbackExit() {
-        var events: [String] = []
-        let fallbackExpectation = expectation(description: "Fallback force exit fires if NSApp.terminate is vetoed")
+    func testPerformUpdateTerminationDismissesSheetsAndSchedulesOffMainFallbackExit() {
+        final class LockedEvents: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+            func append(_ item: String) {
+                lock.lock()
+                items.append(item)
+                lock.unlock()
+            }
+            func snapshot() -> [String] {
+                lock.lock()
+                let copy = items
+                lock.unlock()
+                return copy
+            }
+        }
+
+        let events = LockedEvents()
+        let fallbackSemaphore = DispatchSemaphore(value: 0)
 
         AppUpdateManager.performUpdateTermination(
             stopIPC: { events.append("stopIPC") },
             dismissAttachedSheets: { events.append("dismissSheets") },
             requestGracefulTerminate: { events.append("terminate") },
             forceExit: {
+                XCTAssertFalse(Thread.isMainThread)
                 events.append("forceExit")
-                fallbackExpectation.fulfill()
+                fallbackSemaphore.signal()
             },
             fallbackDelay: 0.05
         )
 
-        XCTAssertEqual(events, ["stopIPC", "dismissSheets", "terminate"])
-        wait(for: [fallbackExpectation], timeout: 1.0)
-        XCTAssertEqual(events, ["stopIPC", "dismissSheets", "terminate", "forceExit"])
+        XCTAssertEqual(events.snapshot(), ["stopIPC", "dismissSheets", "terminate"])
+        // Block the main thread synchronously to prove fallback exit fires even if the main run loop is stalled.
+        XCTAssertEqual(fallbackSemaphore.wait(timeout: .now() + 1.0), .success)
+        XCTAssertEqual(events.snapshot(), ["stopIPC", "dismissSheets", "terminate", "forceExit"])
     }
 }
