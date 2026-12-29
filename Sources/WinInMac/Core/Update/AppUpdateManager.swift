@@ -583,7 +583,7 @@ public final class AppUpdateManager: ObservableObject {
                     workRoot: workRoot
                 )
                 didScheduleReplacement = true
-                NSApp.terminate(nil)
+                self.terminateForUpdate()
             } catch AppUpdateError.cancelled {
                 if case .downloading = self.state {
                     self.state = .available(release)
@@ -712,6 +712,45 @@ public final class AppUpdateManager: ObservableObject {
         _ = try? runTool("/usr/bin/xattr", arguments: ["-cr", stagedAppURL.path])
     }
 
+    private func terminateForUpdate() {
+        Self.performUpdateTermination(
+            stopIPC: {
+                #if !APP_STORE
+                LocalIPCServer.shared.stop()
+                #endif
+            },
+            dismissAttachedSheets: {
+                for window in NSApp.windows {
+                    if let sheet = window.attachedSheet {
+                        window.endSheet(sheet)
+                    }
+                }
+            },
+            requestGracefulTerminate: {
+                NSApp.terminate(nil)
+            },
+            forceExit: {
+                AppLogger.ui.warning("NSApp.terminate(nil) did not exit in time during update; forcing exit(0)")
+                Darwin.exit(0)
+            }
+        )
+    }
+
+    internal static func performUpdateTermination(
+        stopIPC: () -> Void,
+        dismissAttachedSheets: () -> Void,
+        requestGracefulTerminate: () -> Void,
+        forceExit: @escaping @MainActor () -> Void,
+        fallbackDelay: TimeInterval = 1.0
+    ) {
+        stopIPC()
+        dismissAttachedSheets()
+        requestGracefulTerminate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + fallbackDelay) {
+            forceExit()
+        }
+    }
+
     private nonisolated static func spawnSelfReplaceAndRelaunch(
         oldPID: Int32,
         stagedAppURL: URL,
@@ -719,6 +758,7 @@ public final class AppUpdateManager: ObservableObject {
         workRoot: URL
     ) throws {
         let script = """
+        trap '' HUP
         OLD_PID="$1"
         STAGED_APP="$2"
         TARGET_APP="$3"
@@ -770,9 +810,9 @@ public final class AppUpdateManager: ObservableObject {
             targetAppURL.path,
             workRoot.path
         ]
-        proc.standardInput = nil
-        proc.standardOutput = nil
-        proc.standardError = nil
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
         try proc.run()
     }
 

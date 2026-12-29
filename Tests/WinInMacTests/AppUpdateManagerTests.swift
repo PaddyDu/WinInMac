@@ -172,4 +172,25 @@ final class AppUpdateManagerTests: XCTestCase {
         let parsed = try GitHubReleaseParser.parseRelease(from: json)
         XCTAssertEqual(parsed?.expectedSHA256, armHash)
     }
+
+    @MainActor
+    func testPerformUpdateTerminationDismissesSheetsAndSchedulesFallbackExit() {
+        var events: [String] = []
+        let fallbackExpectation = expectation(description: "Fallback force exit fires if NSApp.terminate is vetoed")
+
+        AppUpdateManager.performUpdateTermination(
+            stopIPC: { events.append("stopIPC") },
+            dismissAttachedSheets: { events.append("dismissSheets") },
+            requestGracefulTerminate: { events.append("terminate") },
+            forceExit: {
+                events.append("forceExit")
+                fallbackExpectation.fulfill()
+            },
+            fallbackDelay: 0.05
+        )
+
+        XCTAssertEqual(events, ["stopIPC", "dismissSheets", "terminate"])
+        wait(for: [fallbackExpectation], timeout: 1.0)
+        XCTAssertEqual(events, ["stopIPC", "dismissSheets", "terminate", "forceExit"])
+    }
 }
